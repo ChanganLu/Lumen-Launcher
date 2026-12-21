@@ -1,7 +1,28 @@
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { LauncherError } from '../errors';
 import { DEFAULT_MIRROR, MIRRORS, type MirrorId } from '../net/mirror';
+
+/**
+ * 各平台的默认真实数据目录（Windows: %APPDATA%\LumenLauncher\data；
+ * macOS: ~/Library/Application Support/LumenLauncher/data；Linux: $XDG_DATA_HOME/lumen-launcher）。
+ * 可用环境变量 LUMEN_DATA_DIR 覆盖。
+ */
+export function defaultDataDir(): string {
+  const fromEnv = process.env.LUMEN_DATA_DIR;
+  if (fromEnv && fromEnv.trim()) return path.resolve(fromEnv.trim());
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    return path.join(appData, 'LumenLauncher', 'data');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'LumenLauncher', 'data');
+  }
+  const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  return path.join(xdg, 'lumen-launcher');
+}
 
 export type SharedStorageMethod = 'hardlink' | 'symlink';
 
@@ -139,9 +160,21 @@ export async function loadConfig(dataDir: string): Promise<LauncherConfig> {
 export async function saveConfig(dataDir: string, config: LauncherConfig): Promise<void> {
   const file = configFilePath(dataDir);
   await fsp.mkdir(dataDir, { recursive: true });
-  const temp = `${file}.tmp-${process.pid}`;
+  // 临时文件名带随机后缀：并发保存时互不干扰
+  const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   await fsp.writeFile(temp, `${JSON.stringify(sanitizeConfig(config), null, 2)}\n`, 'utf8');
-  await fsp.rename(temp, file);
+  try {
+    await fsp.rename(temp, file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST' || code === 'EPERM' || code === 'EACCES') {
+      await fsp.rm(file, { force: true });
+      await fsp.rename(temp, file);
+    } else {
+      await fsp.rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
 }
 
 export interface ConfigPatch {

@@ -1,0 +1,26 @@
+{
+  "name": "@lumen/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "out/main.cjs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "electron out/main.cjs",
+    "e2e": "node e2e/smoke.mjs"
+  },
+  "dependencies": {
+    "@lumen/core": "workspace:*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "45.8.2",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "vite": "^8.4.5"
+  }
+}

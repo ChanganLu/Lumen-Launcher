@@ -3,10 +3,11 @@ import path from 'node:path';
 import { errorMessage, LauncherError } from '../errors';
 import type { Logger } from '../logger';
 import { silentLogger } from '../logger';
+import { normalizeHash } from '../net/downloader';
 import type { HttpClient } from '../net/http';
 import { OFFICIAL_URLS } from '../net/mirror';
 import type { MojangService } from '../mojang/mojangService';
-import type { VersionJson } from '../mojang/versionJson';
+import { ensureTrailingSlash, mavenRelativePath, parseMavenName, type VersionJson } from '../mojang/versionJson';
 
 export interface FabricLoaderEntry {
   version: string;
@@ -136,6 +137,16 @@ export class FabricService {
             suggestion: '请重新选择加载器版本。',
           });
         }
+        // 兼容早期缓存：若其中仍有缺少哈希的库，则补全哈希后重写缓存
+        const needsEnrich = cached.libraries.some(
+          (lib) => !(lib.sha1 || lib.sha256 || lib.sha512 || lib.md5 || lib.downloads?.artifact?.sha1) && parseMavenName(lib.name),
+        );
+        if (needsEnrich) {
+          await this.enrichMissingLibraryHashes(cached, options?.signal);
+          const canonical = JSON.stringify(cached);
+          await fsp.writeFile(cachePath, canonical, 'utf8');
+          return { json: cached, raw: canonical, fromCache: true };
+        }
         return { json: cached, raw, fromCache: true };
       }
     } catch (error) {
@@ -169,8 +180,45 @@ export class FabricService {
         suggestion: '请重新选择加载器版本。',
       });
     }
+    // 官方 profile JSON 中的 fabric-loader 库不带哈希；从 Maven 仓库的校验侧车文件（.sha1/.sha512/.sha256）补全
+    await this.enrichMissingLibraryHashes(json, options?.signal);
+    // 以补全后的内容作为规范 JSON 落盘，保证 profileSha1 与之一致
+    const canonicalRaw = JSON.stringify(json);
     await fsp.mkdir(path.dirname(cachePath), { recursive: true });
-    await fsp.writeFile(cachePath, raw, 'utf8');
-    return { json, raw, fromCache: false };
+    await fsp.writeFile(cachePath, canonicalRaw, 'utf8');
+    return { json, raw: canonicalRaw, fromCache: false };
+  }
+
+  /**
+   * 为缺少哈希的库（典型如 net.fabricmc:fabric-loader）查询 Maven 仓库的校验文件并补全哈希。
+   * 若仓库未提供任何校验信息，保留原样（后续解析阶段会给出“缺少校验哈希”的可读错误）。
+   */
+  private async enrichMissingLibraryHashes(json: VersionJson, signal?: AbortSignal): Promise<void> {
+    for (const lib of json.libraries ?? []) {
+      const hasHash = Boolean(lib.sha1 || lib.sha256 || lib.sha512 || lib.md5 || lib.downloads?.artifact?.sha1);
+      if (hasHash) continue;
+      const maven = parseMavenName(lib.name);
+      if (!maven) continue;
+      const base = ensureTrailingSlash(lib.url ?? OFFICIAL_URLS.librariesBase);
+      const artifactUrl = `${base}${mavenRelativePath(maven)}`;
+      for (const [ext, field] of [
+        ['sha1', 'sha1'],
+        ['sha512', 'sha512'],
+        ['sha256', 'sha256'],
+      ] as const) {
+        try {
+          const { text } = await this.http.getText(`${artifactUrl}.${ext}`, { signal, retries: 1 });
+          const token = text.trim().split(/\s+/)[0] ?? '';
+          const hash = normalizeHash(token);
+          if (hash && hash.length === (ext === 'sha1' ? 40 : ext === 'sha256' ? 64 : 128)) {
+            (lib as { sha1?: string; sha256?: string; sha512?: string })[field] = hash;
+            this.logger.info(`已从 Maven 仓库补全校验哈希：${lib.name}（${ext}=${hash.slice(0, 12)}…）`);
+            break;
+          }
+        } catch (error) {
+          this.logger.warn(`获取校验文件失败（${artifactUrl}.${ext}）：${errorMessage(error)}`);
+        }
+      }
+    }
   }
 }

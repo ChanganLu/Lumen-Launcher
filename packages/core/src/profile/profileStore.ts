@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteJson } from '../library/resourceLibrary';
@@ -121,7 +122,7 @@ export class ProfileStore {
     const normalized = normalizeProfile(profile, { id: profile.id });
     normalized.updatedAt = new Date().toISOString();
     const file = this.profilePath(profile.id);
-    const temp = `${file}.tmp-${process.pid}`;
+    const temp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
     await fsp.writeFile(temp, serializeProfile(normalized), 'utf8');
     try {
       await fsp.rename(temp, file);
