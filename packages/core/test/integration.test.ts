@@ -370,6 +370,37 @@ route('/data/P7dR8mSH/fabric-api-0.1.0.jar', fabricApiJar);
 route('/data/BETAONLY/betaonly-1.0.jar', betaOnlyJar);
 route('/data/NICERP/nicerp.zip', resourcePackZip);
 
+// ---- 正版登录（Microsoft 设备码 / Xbox Live / XSTS / Minecraft 服务）模拟路由 ----
+const liveProfile = { id: '11111111222233334444555555555555', name: 'LivePlayer', skins: [{ id: 's1', state: 'ACTIVE', url: 'https://textures.minecraft.net/texture/live' }] };
+type PostHandler = (body: string, headers: http.IncomingHttpHeaders) => { status?: number; body: object | string };
+const postRoutes = new Map<string, PostHandler>();
+postRoutes.set('/consumers/oauth2/v2.0/devicecode', (body) => {
+  const form = new URLSearchParams(body);
+  if (form.get('client_id') !== 'integration-client') {
+    return { status: 401, body: { error: 'unauthorized_client', error_description: "AADSTS700016: Application with identifier 'unknown' was not found in the directory 'consumers'." } };
+  }
+  return {
+    status: 200,
+    body: { device_code: 'integration-device-code', user_code: 'INTG-CODE', verification_uri: 'https://www.microsoft.com/link', expires_in: 900, interval: 1 },
+  };
+});
+postRoutes.set('/consumers/oauth2/v2.0/token', (body) => {
+  const form = new URLSearchParams(body);
+  if (form.get('grant_type') === 'refresh_token') {
+    return { status: 200, body: { access_token: 'ms-access-it-2', refresh_token: 'ms-refresh-it-2', expires_in: 3600, token_type: 'Bearer' } };
+  }
+  return { status: 200, body: { access_token: 'ms-access-it', refresh_token: 'ms-refresh-it', expires_in: 3600, token_type: 'Bearer', scope: 'XboxLive.signin offline_access' } };
+});
+postRoutes.set('/user/authenticate', () => ({ status: 200, body: { Token: 'xbl-it', DisplayClaims: { xui: [{ uhs: 'uhs-it', xid: '2535' }] } } }));
+postRoutes.set('/xsts/authorize', () => ({ status: 200, body: { Token: 'xsts-it', DisplayClaims: { xui: [{ uhs: 'uhs-it', xid: '2535' }] } } }));
+postRoutes.set('/authentication/login_with_xbox', (body) => {
+  const parsed = JSON.parse(body) as { identityToken?: string };
+  if (parsed.identityToken !== 'XBL3.0 x=uhs-it;xsts-it') return { status: 400, body: { errorMessage: 'bad identity token' } };
+  return { status: 200, body: { access_token: 'mc-live-token-abc123', expires_in: 86400, token_type: 'Bearer' } };
+});
+route('/entitlements/mcstore', { items: [{ name: 'game_minecraft' }, { name: 'product_minecraft' }] }, 'application/json');
+route('/minecraft/profile', liveProfile, 'application/json');
+
 let server: http.Server;
 let baseUrl = '';
 let tmpRoot = '';
@@ -387,6 +418,17 @@ const routingFetch: FetchLike = async (url, init) => {
 beforeAll(async () => {
   server = http.createServer((req, res) => {
     const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (req.method === 'POST' && postRoutes.has(parsed.pathname)) {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const handler = postRoutes.get(parsed.pathname)!;
+        const result = handler(Buffer.concat(chunks).toString('utf8'), req.headers);
+        res.writeHead(result.status ?? 200, { 'content-type': 'application/json' });
+        res.end(typeof result.body === 'string' ? result.body : JSON.stringify(result.body));
+      });
+      return;
+    }
     const entry = routes.get(parsed.pathname);
     if (!entry) {
       res.writeHead(404, { 'content-type': 'text/plain' });
@@ -747,5 +789,94 @@ describe('端到端：解析 → 安装 → 校验修复 → 共享存储 → �
     expect(arg('--height')).toBe('480');
     expect(arg('--uuid')).toMatch(/^[0-9a-f-]{36}$/);
     expect(logs.some((l) => l.includes('使用 Java 25'))).toBe(true);
+  });
+
+  it('12. 自定义实例目录：更改后在新的目录物化，恢复默认后回到 instances/<id>', async () => {
+    const customDir = path.join(tmpRoot, 'custom-game-dir');
+    const updated = await ctx.updateProfile('e2e', { instanceDir: customDir });
+    expect(updated.instanceDir).toBe(customDir);
+    expect(updated.locked).toBeDefined(); // 非结构性修改：锁文件保留
+    expect(await ctx.getInstanceDir('e2e')).toBe(path.resolve(customDir));
+
+    const ensured = await ctx.installer.ensureInstance('e2e');
+    expect(ensured.repaired).toBe(14);
+    expect(ensured.validation.ok).toBe(true);
+    expect(await fsp.readFile(path.join(customDir, 'mods', 'sodium-1.0.0.jar'))).toEqual(sodiumReleaseJar);
+    expect(await fsp.readFile(path.join(customDir, 'assets', 'objects', asset1Sha1.slice(0, 2), asset1Sha1))).toEqual(asset1);
+    expect((await ctx.validateInstance('e2e')).ok).toBe(true);
+
+    // 恢复默认目录：默认实例目录中的文件仍然完整
+    const restored = await ctx.updateProfile('e2e', { instanceDir: null });
+    expect(restored.instanceDir).toBeUndefined();
+    expect(await ctx.getInstanceDir('e2e')).toBe(path.join(tmpRoot, 'instances', 'e2e'));
+    expect((await ctx.validateInstance('e2e')).ok).toBe(true);
+  });
+
+  it('13. 资源库目录：拒绝当前资源库的子目录；迁移并切换根目录；切回默认目录', async () => {
+    const libRoot = path.join(tmpRoot, 'library');
+    const before = await ctx.libraryStats();
+    await expect(ctx.switchLibraryDir({ newDir: path.join(libRoot, 'nested'), migrate: false })).rejects.toMatchObject({ code: 'LIBRARY_DIR_INVALID' });
+
+    const movedDir = path.join(tmpRoot, 'library-on-other-disk');
+    const progressPhases: string[] = [];
+    const moved = await ctx.switchLibraryDir({ newDir: movedDir, migrate: true, hooks: { onProgress: (p) => progressPhases.push(String(p.phase)), jobId: 'move-lib' } });
+    expect(moved.migrated).toBe(true);
+    expect(moved.files).toBeGreaterThan(14);
+    expect(progressPhases).toContain('library');
+    expect(ctx.config.libraryDir).toBe(path.resolve(movedDir));
+    expect(ctx.library.root).toBe(path.resolve(movedDir));
+    expect(await ctx.library.hasObject(sodiumReleaseSha1)).toBe(true);
+    expect(await ctx.library.verifyObject(sodiumReleaseSha1)).toBe(true);
+    const after = await ctx.libraryStats();
+    expect(after.totalObjects).toBe(before.totalObjects);
+    expect(after.entries.find((e) => e.hash === sodiumReleaseSha1)?.usageCount).toBe(1);
+    // 旧目录不被删除
+    expect(await fsp.readFile(path.join(libRoot, 'objects', sodiumReleaseSha1.slice(0, 2), sodiumReleaseSha1))).toEqual(sodiumReleaseJar);
+    // 切回默认目录
+    const back = await ctx.switchLibraryDir({ newDir: null, migrate: true });
+    expect(back.migrated).toBe(true);
+    expect(ctx.config.libraryDir).toBeNull();
+    expect(ctx.library.root).toBe(path.join(tmpRoot, 'library'));
+    expect(await ctx.library.hasObject(sodiumReleaseSha1)).toBe(true);
+    expect((await ctx.validateInstance('e2e')).ok).toBe(true);
+  });
+
+  it('14. 正版账号：设备码登录 → 保存账号 → 以正版令牌 dry-run 启动且日志不泄露令牌', async () => {
+    await expect(ctx.authService.startDeviceCode()).rejects.toMatchObject({ code: 'MSA_CLIENT_ID_MISSING' });
+    await ctx.updateConfig({ auth: { msClientId: 'integration-client' }, account: { type: 'microsoft' } });
+    let seenCode = '';
+    const statuses: string[] = [];
+    const account = await ctx.authService.loginWithDeviceCode({
+      onDeviceCode: (info) => {
+        seenCode = info.userCode;
+      },
+      onStatus: (line) => statuses.push(line),
+      expected: { name: 'liveplayer', uuid: '11111111-2222-3333-4444-555555555555' },
+    });
+    expect(seenCode).toBe('INTG-CODE');
+    expect(account).toMatchObject({ name: 'LivePlayer', uuid: '11111111-2222-3333-4444-555555555555', xuid: '2535', skinUrl: 'https://textures.minecraft.net/texture/live' });
+    expect(statuses.length).toBeGreaterThanOrEqual(2);
+
+    const accountsRaw = await fsp.readFile(path.join(tmpRoot, 'accounts.json'), 'utf8');
+    const accountsFile = JSON.parse(accountsRaw);
+    expect(accountsFile.activeAccountId).toBe('11111111-2222-3333-4444-555555555555');
+    expect(accountsFile.accounts[0].refreshToken).toBe('plain:ms-refresh-it');
+
+    const logs: string[] = [];
+    const handle = await ctx.launchProfile('e2e', { dryRun: true, onLog: (line) => logs.push(line) });
+    const arg = (flag: string) => handle.command[handle.command.indexOf(flag) + 1];
+    expect(arg('--username')).toBe('LivePlayer');
+    expect(arg('--uuid')).toBe('11111111-2222-3333-4444-555555555555');
+    expect(arg('--accessToken')).toBe('mc-live-token-abc123');
+    const joined = logs.join('\n');
+    expect(joined).toContain('使用正版账号 LivePlayer');
+    expect(joined).not.toContain('mc-live-token-abc123');
+
+    // 切回离线账号：恢复离线 UUID 与占位令牌
+    await ctx.updateConfig({ account: { type: 'offline' } });
+    const offline = await ctx.launchProfile('e2e', { dryRun: true });
+    expect(offline.command[offline.command.indexOf('--username') + 1]).toBe('Player');
+    expect(offline.command[offline.command.indexOf('--accessToken') + 1]).toBe('0');
+    await ctx.updateConfig({ account: { type: 'microsoft' } });
   });
 });

@@ -1,5 +1,45 @@
 # CHANGELOG
 
+## [0.3.0] - 2026-12-21
+
+### 新增能力
+
+- **正版账号登录（Microsoft 设备码流程）**
+  - `@lumen/core/src/auth/`：`MicrosoftOAuthClient`（OAuth 2.0 设备码：`devicecode` + 轮询 `token`，处理 `authorization_pending` / `slow_down` / `expired_token` / `authorization_declined`；`refresh_token` 续期并轮换）；`MinecraftAuthChain`（Xbox Live `user/authenticate` → XSTS `xsts/authorize` → `authentication/login_with_xbox` → `entitlements/mcstore` → `minecraft/profile`，解析玩家名/UUID/XUID/皮肤，XErr 错误码映射为中文可读说明与建议）；`AccountStore`（`accounts.json`，保存玩家名、UUID、XUID、皮肤地址、时间与密文令牌，文件权限尽量 0600）；`AuthService`（设备码登录编排、期望账号校验 `expected.name/uuid`、多账号活跃切换、按需自动刷新、启动凭据解析）。
+  - 启动：`config.account.type` 支持 `offline | microsoft`；正版模式使用 `userType=msa`、真实 `--accessToken`、`--uuid`、`--xuid`、`--username`，令牌临近过期（30 分钟）自动续期，被撤销时提示重新登录；**启动日志与 `--dry-run` 输出会把 `--accessToken` 脱敏为 `***`**。
+  - Microsoft 应用 Client ID：第三方启动器必须使用自己注册的 Azure 公共客户端应用（不内置、不复用他人 ID）。支持在设置中填写 `auth.msClientId` 或环境变量 `LUMEN_MS_CLIENT_ID`；未配置/无效（AADSTS700016/700038）时给出可读错误与注册指引（新增 `docs/MSA_LOGIN.md`）。
+  - 桌面端「设置 → 账号」：离线账号 / Microsoft 正版账号切换；Client ID 输入与折叠式注册步骤；账号列表（玩家名、UUID、XUID、活跃/当前启动徽标、令牌到期时间）支持设为活跃、刷新凭据、移除；「使用 Microsoft 登录」弹出设备码对话框（大号设备码、复制、打开微软登录页、自动轮询、取消/重试、错误展示）。
+  - CLI：`lumen account list|status|login|use|refresh|remove`（`account login --client-id --expected-name --expected-uuid --no-switch`），`config set ms-client-id|account-type`。
+- **可修改文件 / 资源目录**
+  - **数据目录**：桌面端「设置 → 目录与下载 → 更改目录…」可选择新目录、迁移全部现有数据（config/accounts/profiles/library/instances/meta/servers）或仅切换并初始化空配置；切换后界面自动重新加载，指针保存在 Electron userData 下的 `launcher-location.json`，下次启动自动沿用；禁止选择当前数据目录的上级/子目录；游戏运行时拒绝切换。
+  - **资源库目录**：`config.libraryDir`（默认 `<数据目录>/library`）；`LauncherContext.switchLibraryDir({newDir, migrate})` 支持迁移现有 library（对象/索引/使用计数）并切换根目录，或恢复默认；旧目录文件不删除；CLI `config set library-dir`（不自动迁移）与桌面端目录设置卡片/迁移确认弹窗。
+  - **每个配置的实例（游戏）目录**：`Profile.instanceDir`（可选，默认 `<数据目录>/instances/<id>`）；配置页「游戏与加载器 → 实例目录」显示当前路径并提供“更改目录 / 恢复默认”，更改后下次启动/校验在新目录从资源库重新物化（非结构性修改，锁文件保持有效）；CLI `profile update <id> --instance-dir <目录> | --reset-instance-dir`。
+  - `copyDirectory()`（`fsutil.ts`）：递归复制、跳过规则、进度回调、取消信号、符号链接重建/回退、禁止复制到自身子目录。
+- **颜色主题**
+  - `config.appearance = { theme: 'dark' | 'light' | 'system', accent: 'emerald' | 'blue' | 'violet' | 'amber' | 'rose' }`；桌面端「设置 → 外观主题」三张主题预览卡片（深色/浅色/跟随系统）+ 5 个强调色色板，点击立即生效并写入 config.json；“跟随系统”随 `prefers-color-scheme` 实时切换。
+  - 样式表全面 CSS 变量化（表面、输入框、滚动条、语义徽标、提示条、toast 等），使用 `color-mix()` 派生强调色透明度；提供浅色主题覆盖与基于强调色的主要按钮、选中态、进度条、品牌标识、开关；语义色（release/匹配/警告/错误等）保持固定含义。CLI `config set theme|accent`。
+
+### 验证记录
+
+- 测试：`pnpm test` **11 个文件 109 个测试全部通过**（新增 `auth.test.ts`、`fsutil.test.ts`，集成测试新增步骤 12–14）。
+  - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码范围与请求格式、pending/slow_down/expired/declined、XSTS XErr(2148916238) 与未拥有游戏、期望账号匹配/不匹配、AbortSignal 取消、XBL/XSTS/identityToken 请求体校验、令牌保存（`plain:` 密文）、24h 内复用、临近过期自动刷新与 refresh token 轮换、被撤销时 `MSA_RELOGIN_REQUIRED`、离线模式、多账号切换/移除、损坏账号文件、命令行脱敏。
+  - `integration.test.ts`：自定义实例目录物化 14 个文件并恢复默认；资源库目录子目录拒绝、迁移切换与切回默认；正版设备码登录 → `accounts.json` → dry-run 启动参数为真实令牌/UUID/玩家名且日志中不出现令牌。
+- **真实端点探测**：以无效 Client ID 访问 `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`，确认 `AADSTS700016`（未注册 GUID）与 `AADSTS700038`（格式无效）均被映射为“Microsoft 应用 Client ID 无效或未启用公共客户端”并附建议；旧 Xbox Live ID `00000000402b5328` 在该端点同样不可用（需自建 Azure 应用）。
+- 桌面端 E2E：主题切到浅色+星蓝后验证 `data-theme/data-accent` 与 config.json 并截图（随后还原）；账号切到 Microsoft 模式且未配置 Client ID 时提示可读错误并截图；通过同一 IPC 验证资源库目录迁移/恢复默认、数据目录迁移（14 个文件 + `launcher-location.json` 指针）与界面重载后新数据目录生效；真实数据巡检额外输出深色/浅色两套主题截图。
+- 原有真实游戏启动链路（MC 26.4.1 + Fabric + Sodium 主菜单）保持可用（离线账号）。
+
+### 已知限制
+
+- **真实微软账号的端到端登录需要用户自行注册 Azure 公共客户端应用并提供 Client ID**（免费，约 2 分钟，步骤见 `docs/MSA_LOGIN.md`）。自动化测试以本地 mock 服务器验证了从设备码到启动参数的完整链路；真实端点目前验证到设备码错误路径，最终在浏览器输入设备码并同意授权需要用户本人操作（启动器不会、也不应接触你的 Microsoft 密码/手机号）。
+- `accounts.json` 默认以 `plain:` 前缀保存 refresh token 与 Minecraft 访问令牌（文件权限尽量 0600），尚未接入 Windows DPAPI / 系统密钥库；请勿分享数据目录。
+- 桌面端原生“选择文件夹”对话框无法被 Playwright 自动化，E2E 通过同一 IPC 验证迁移/切换逻辑，界面按钮与真实对话框仅人工路径覆盖。
+- 主题样式使用 CSS `color-mix()`（Electron 45 / Chromium 支持）；浅色主题下控制台与 JSON 查看器保持深色以便阅读日志。
+- 数据目录切换时不检查磁盘剩余空间；迁移采用“复制后切换”，原目录不删除（需用户自行清理）。
+
+### 实验性开关状态
+
+- 未变化：`experimentalSharedStorage = false`（默认关闭）。本轮未改动共享存储门控逻辑；更改资源库目录后若开启硬链接共享，跨分区的实例会在下一次启动校验时按回退规则重新物化。
+
 ## [0.2.0] - 2026-12-21
 
 ### 新增能力

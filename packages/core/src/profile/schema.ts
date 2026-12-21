@@ -102,6 +102,8 @@ export interface Profile {
   java: { path?: string; minMemoryMb?: number; maxMemoryMb?: number; extraArgs: string[] };
   resolution?: { width: number; height: number } | null;
   storage: { strategy: StorageStrategy };
+  /** 可选：自定义实例（游戏）目录；留空使用 <数据目录>/instances/<id> */
+  instanceDir?: string;
   createdAt: string;
   updatedAt: string;
   locked?: ProfileLock;
@@ -195,6 +197,7 @@ export function normalizeProfile(raw: unknown, options?: { id?: string }): Profi
 
   const storageInput = (input.storage && typeof input.storage === 'object' ? input.storage : {}) as Record<string, unknown>;
   const storage: Profile['storage'] = { strategy: storageInput.strategy === 'shared' ? 'shared' : 'copy' };
+  const instanceDir = typeof input.instanceDir === 'string' && input.instanceDir.trim() ? input.instanceDir.trim() : undefined;
 
   const now = new Date().toISOString();
   const profile: Profile = {
@@ -212,6 +215,7 @@ export function normalizeProfile(raw: unknown, options?: { id?: string }): Profi
     createdAt: typeof input.createdAt === 'string' ? input.createdAt : now,
     updatedAt: typeof input.updatedAt === 'string' ? input.updatedAt : now,
   };
+  if (instanceDir) profile.instanceDir = instanceDir;
   if (input.locked && typeof input.locked === 'object') {
     profile.locked = input.locked as ProfileLock;
   }

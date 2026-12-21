@@ -61,8 +61,8 @@ export interface InstanceLayout {
   verifyCacheFile: string;
 }
 
-export function instanceLayout(dataDir: string, profileId: string): InstanceLayout {
-  const root = path.join(dataDir, 'instances', profileId);
+export function instanceLayoutAt(rootDir: string): InstanceLayout {
+  const root = path.resolve(rootDir);
   const lumenDir = path.join(root, '.lumen');
   return {
     root,
@@ -77,6 +77,11 @@ export function instanceLayout(dataDir: string, profileId: string): InstanceLayo
     markerFile: path.join(lumenDir, 'materialization.json'),
     verifyCacheFile: path.join(lumenDir, 'verify-cache.json'),
   };
+}
+
+export function instanceLayout(dataDir: string, profileId: string, instanceDir?: string): InstanceLayout {
+  const root = instanceDir ? path.resolve(instanceDir) : path.join(dataDir, 'instances', profileId);
+  return instanceLayoutAt(root);
 }
 
 export interface InstallReport {
@@ -323,8 +328,10 @@ export class Installer {
     this.logger = options.logger ?? silentLogger;
   }
 
-  layout(profileId: string): InstanceLayout {
-    return instanceLayout(this.dataDir, profileId);
+  /** 实例目录布局：若 Profile 指定了 instanceDir 则使用该目录，否则使用 <dataDir>/instances/<id> */
+  layout(profile: Pick<Profile, 'id' | 'instanceDir'>): InstanceLayout {
+    const root = profile.instanceDir ? path.resolve(profile.instanceDir) : path.join(this.dataDir, 'instances', profile.id);
+    return instanceLayoutAt(root);
   }
 
   /** 解析 Profile（重新计算锁文件）并保存 */
@@ -578,7 +585,7 @@ export class Installer {
 
     // 物化
     const strategy = createStrategy(resolveEffectiveStrategy(profile, this.config()), this.logger);
-    const layout = this.layout(profile.id);
+    const layout = this.layout(profile);
     await fsp.mkdir(layout.root, { recursive: true });
     let materialized = 0;
     let unchanged = 0;
@@ -680,7 +687,7 @@ export class Installer {
     }
     const assetIndex = await this.loadAssetIndex(lock, lock.minecraft.assetIndex.sha1);
     const expected = buildExpectedFiles(profile, assetIndex);
-    const layout = this.layout(profile.id);
+    const layout = this.layout(profile);
     const effective = resolveEffectiveStrategy(profile, this.config());
     const strategy = createStrategy(effective, this.logger);
     const cache = await this.readVerifyCache(layout);
@@ -780,7 +787,7 @@ export class Installer {
     const assetIndex = await this.loadAssetIndex(lock, lock.minecraft.assetIndex.sha1);
     const expected = buildExpectedFiles(profile, assetIndex);
     const expectedByPath = new Map(expected.map((f) => [f.relPath, f]));
-    const layout = this.layout(profile.id);
+    const layout = this.layout(profile);
 
     const brokenFiles: ExpectedFile[] = [];
     for (const issue of first.issues) {

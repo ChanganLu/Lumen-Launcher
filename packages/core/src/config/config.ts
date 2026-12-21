@@ -25,6 +25,23 @@ export function defaultDataDir(): string {
 }
 
 export type SharedStorageMethod = 'hardlink' | 'symlink';
+export type AccountType = 'offline' | 'microsoft';
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type AccentColor = 'emerald' | 'blue' | 'violet' | 'amber' | 'rose';
+
+export const THEME_MODES: { id: ThemeMode; label: string }[] = [
+  { id: 'dark', label: '深色' },
+  { id: 'light', label: '浅色' },
+  { id: 'system', label: '跟随系统' },
+];
+
+export const ACCENT_COLORS: { id: AccentColor; label: string }[] = [
+  { id: 'emerald', label: '翡翠绿' },
+  { id: 'blue', label: '星蓝' },
+  { id: 'violet', label: '紫罗兰' },
+  { id: 'amber', label: '琥珀' },
+  { id: 'rose', label: '玫红' },
+];
 
 export interface LauncherConfig {
   formatVersion: 1;
@@ -45,7 +62,19 @@ export interface LauncherConfig {
     defaultMaxMemoryMb: number;
   };
   account: {
+    /** 启动时使用的账号类型：离线账号或 Microsoft 正版账号（后者使用 accounts.json 中的活跃账号） */
+    type: AccountType;
     username: string;
+  };
+  auth: {
+    /** 自建 Azure 应用（公共客户端）的 Application (client) ID；设备码登录必需 */
+    msClientId: string;
+  };
+  /** 资源库根目录覆盖（留空/null 表示使用 <数据目录>/library） */
+  libraryDir: string | null;
+  appearance: {
+    theme: ThemeMode;
+    accent: AccentColor;
   };
   download: {
     concurrency: number;
@@ -68,7 +97,16 @@ export const DEFAULT_CONFIG: LauncherConfig = {
     defaultMaxMemoryMb: 2048,
   },
   account: {
+    type: 'offline',
     username: 'Player',
+  },
+  auth: {
+    msClientId: '',
+  },
+  libraryDir: null,
+  appearance: {
+    theme: 'dark',
+    accent: 'emerald',
   },
   download: {
     concurrency: 12,
@@ -100,9 +138,14 @@ export function sanitizeConfig(raw: unknown): LauncherConfig {
   const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const java = (input.java && typeof input.java === 'object' ? input.java : {}) as Record<string, unknown>;
   const account = (input.account && typeof input.account === 'object' ? input.account : {}) as Record<string, unknown>;
+  const auth = (input.auth && typeof input.auth === 'object' ? input.auth : {}) as Record<string, unknown>;
+  const appearance = (input.appearance && typeof input.appearance === 'object' ? input.appearance : {}) as Record<string, unknown>;
   const download = (input.download && typeof input.download === 'object' ? input.download : {}) as Record<string, unknown>;
   const mirror = input.mirror === 'bmclapi' || input.mirror === 'official' ? input.mirror : DEFAULT_MIRROR;
   const method = input.sharedStorageMethod === 'symlink' ? 'symlink' : 'hardlink';
+  const accountType: AccountType = account.type === 'microsoft' ? 'microsoft' : 'offline';
+  const theme: ThemeMode = appearance.theme === 'light' || appearance.theme === 'system' ? appearance.theme : 'dark';
+  const accent: AccentColor = ACCENT_COLORS.some((c) => c.id === appearance.accent) ? (appearance.accent as AccentColor) : 'emerald';
   return {
     formatVersion: 1,
     mirror,
@@ -116,7 +159,16 @@ export function sanitizeConfig(raw: unknown): LauncherConfig {
       defaultMaxMemoryMb: asNumber(java.defaultMaxMemoryMb, DEFAULT_CONFIG.java.defaultMaxMemoryMb, 256, 262144),
     },
     account: {
+      type: accountType,
       username: asString(account.username, DEFAULT_CONFIG.account.username).trim() || 'Player',
+    },
+    auth: {
+      msClientId: asString(auth.msClientId, '').trim(),
+    },
+    libraryDir: typeof input.libraryDir === 'string' && input.libraryDir.trim() ? input.libraryDir.trim() : null,
+    appearance: {
+      theme,
+      accent,
     },
     download: {
       concurrency: asNumber(download.concurrency, DEFAULT_CONFIG.download.concurrency, 1, 64),
@@ -184,6 +236,9 @@ export interface ConfigPatch {
   curseForgeApiKey?: string;
   java?: Partial<LauncherConfig['java']>;
   account?: Partial<LauncherConfig['account']>;
+  auth?: Partial<LauncherConfig['auth']>;
+  libraryDir?: string | null;
+  appearance?: Partial<LauncherConfig['appearance']>;
   download?: Partial<LauncherConfig['download']>;
   manifestCacheMinutes?: number;
 }
@@ -194,6 +249,8 @@ export function applyConfigPatch(current: LauncherConfig, patch: ConfigPatch): L
     ...patch,
     java: { ...current.java, ...patch.java },
     account: { ...current.account, ...patch.account },
+    auth: { ...current.auth, ...patch.auth },
+    appearance: { ...current.appearance, ...patch.appearance },
     download: { ...current.download, ...patch.download },
   });
 }

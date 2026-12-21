@@ -1,5 +1,6 @@
 import type {
   ConfigPatch,
+  PublicAccount,
   CreateProfileInput,
   EffectiveStrategy,
   FabricLoaderEntry,
@@ -75,6 +76,33 @@ export interface RebuildResultDTO {
   corrupted: string[];
 }
 
+export interface DeviceCodeInfoDTO {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  intervalSeconds: number;
+  expiresInSeconds: number;
+  message?: string;
+}
+
+export interface DeviceLoginStartDTO {
+  flowId: string;
+  info: DeviceCodeInfoDTO;
+}
+
+export interface SwitchDataDirResultDTO {
+  info: AppInfo;
+  migrated: boolean;
+  files: number;
+}
+
+export interface SwitchLibraryDirResultDTO {
+  config: LauncherConfig;
+  migrated: boolean;
+  files: number;
+  bytes: number;
+}
+
 export type LumenEvent =
   | { type: 'progress'; jobId?: string; progress: JobProgress }
   | { type: 'launch-log'; profileId: string; line: string }
@@ -120,6 +148,7 @@ export type {
   ProjectSearchHit,
   ProjectVersionsDTO,
   ProvisionedRuntime,
+  PublicAccount,
   Requirement,
   ServerBuildSummary,
   ServerDetails,

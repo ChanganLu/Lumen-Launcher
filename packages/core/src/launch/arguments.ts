@@ -176,8 +176,21 @@ export function fullCommandLine(javaPath: string, built: BuiltCommand): string[]
   return [javaPath, ...built.jvmArgs, built.mainClass, ...built.gameArgs];
 }
 
+const SENSITIVE_ARG_FLAGS = new Set(['--accessToken', '--session', '--authAccessToken']);
+
+/** 把命令行中的访问令牌等敏感值替换为 ***，用于日志与界面展示 */
+export function redactCommand(command: string[]): string[] {
+  const out = [...command];
+  for (let i = 0; i < out.length - 1; i++) {
+    if (SENSITIVE_ARG_FLAGS.has(out[i]!)) out[i + 1] = '***';
+  }
+  return out;
+}
+
 export function describeCommandForLog(command: string[]): string {
-  return command.map((part) => (/[\s"]/.test(part) ? JSON.stringify(part) : part)).join(' ');
+  return redactCommand(command)
+    .map((part) => (/[\s"]/.test(part) ? JSON.stringify(part) : part))
+    .join(' ');
 }
 
 export function resolveInstanceAssetsDir(instanceRoot: string): string {

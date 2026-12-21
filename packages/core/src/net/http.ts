@@ -26,7 +26,7 @@ export const nodeFetch: FetchLike = (url, init) => {
   return fetch(url, init as RequestInit | undefined) as unknown as Promise<FetchResponseLike>;
 };
 
-export const DEFAULT_USER_AGENT = 'LumenLauncher/0.1.0 (Minecraft Java Edition launcher; +https://github.com/lumen-launcher)';
+export const DEFAULT_USER_AGENT = 'LumenLauncher/0.3.0 (Minecraft Java Edition launcher; +https://github.com/lumen-launcher)';
 
 export class HttpStatusError extends Error {
   readonly status: number;
@@ -221,4 +221,77 @@ export class HttpClient {
       return Buffer.from(arrayBuffer);
     });
   }
+
+  /**
+   * 单次原始请求（不重试、不改写镜像）：返回状态码与解析后的 JSON / 原始文本。
+   * 用于 OAuth、Xbox Live、Minecraft 服务等需要读取错误响应体的接口。
+   */
+  async requestRaw<T = unknown>(
+    method: 'GET' | 'POST',
+    url: string,
+    body?: { kind: 'json'; value: unknown } | { kind: 'form'; value: Record<string, string> },
+    opts?: { headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<RawHttpResponse<T>> {
+    const timeoutMs = opts?.timeoutMs ?? 30_000;
+    if (opts?.signal?.aborted) throw new LauncherError('请求已取消', { code: 'CANCELLED' });
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(opts?.signal?.reason);
+    opts?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(new Error(`请求超时（${timeoutMs} ms）`)), timeoutMs);
+    const headers: Record<string, string> = {
+      'User-Agent': this.userAgent,
+      Accept: 'application/json',
+      ...opts?.headers,
+    };
+    let payload: string | undefined;
+    if (body?.kind === 'json') {
+      headers['Content-Type'] = headers['Content-Type'] ?? 'application/json';
+      payload = JSON.stringify(body.value);
+    } else if (body?.kind === 'form') {
+      headers['Content-Type'] = headers['Content-Type'] ?? 'application/x-www-form-urlencoded';
+      payload = new URLSearchParams(body.value).toString();
+    }
+    try {
+      const response = await this.fetchImpl(url, { method, headers, body: payload, signal: controller.signal });
+      const text = await response.text();
+      let data: T | null = null;
+      if (text) {
+        try {
+          data = JSON.parse(text) as T;
+        } catch {
+          data = null;
+        }
+      }
+      return { status: response.status, ok: response.ok, data, text, url };
+    } catch (error) {
+      if (error instanceof LauncherError) throw error;
+      if (opts?.signal?.aborted) throw new LauncherError('请求已取消', { code: 'CANCELLED' });
+      let host = url;
+      try {
+        host = new URL(url).host;
+      } catch {
+        /* keep url */
+      }
+      throw new LauncherError(`无法连接 ${host}：${errorMessage(error)}`, {
+        code: 'NETWORK_ERROR',
+        suggestion: '请检查网络连接后重试（部分服务在部分网络环境下可能无法直接访问）。',
+        cause: error,
+      });
+    } finally {
+      clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  async getRaw<T = unknown>(url: string, opts?: { headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number }): Promise<RawHttpResponse<T>> {
+    return this.requestRaw<T>('GET', url, undefined, opts);
+  }
+}
+
+export interface RawHttpResponse<T = unknown> {
+  status: number;
+  ok: boolean;
+  data: T | null;
+  text: string;
+  url: string;
 }

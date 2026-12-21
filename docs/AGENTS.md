@@ -16,13 +16,13 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 9 个测试文件） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 11 个测试文件 / 109 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
 | 启动桌面端 | `pnpm start`（前置 `pnpm build:desktop`） |
-| 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时数据目录）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录做视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
-| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令 |
+| 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时目录：通过 `LUMEN_USER_DATA_DIR` 隔离 Electron userData 与初始数据目录，覆盖配置/模组/主题/账号/共享存储/资源库与数据目录迁移）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录（`LUMEN_DATA_DIR`）做深色/浅色主题视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
+| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`） |
 | 最小示例 | `pnpm example:minimal`（见下） |
 
 ### 最小示例（指定 MC 版本 + 加载器创建 Profile，自动下载并启动到主菜单）
@@ -47,9 +47,15 @@ packages/
     src/
       errors.ts             LauncherError（message + suggestion）与 UserFacingError
       platform.ts           OS/架构探测、安全路径拼接
-      config/config.ts      LauncherConfig 默认值、读写、defaultDataDir()
+      config/config.ts      LauncherConfig 默认值、读写、defaultDataDir()（含 account.type、auth.msClientId、libraryDir、appearance.theme/accent）
+      fsutil.ts             copyDirectory / isSubPath（数据目录、资源库迁移用）
+      auth/accountStore.ts  accounts.json 账号存储（列表/活跃账号，令牌以 SecretCipher 加密，默认 plain: 前缀）
+      auth/microsoft.ts     Microsoft OAuth 2.0 设备码客户端（devicecode / 轮询 / refresh，AADSTS 错误映射）
+      auth/minecraftAuth.ts Xbox Live → XSTS → login_with_xbox → entitlements → profile（XErr 中文映射、UUID 格式化）
+      auth/authService.ts   AuthService：设备码登录编排、期望账号校验、刷新续期、多账号、启动凭据解析
+      auth/offline.ts       offlineUuid / normalizeUuid
       net/mirror.ts         下载源（official / bmclapi）与 URL 改写、候选顺序
-      net/http.ts           HttpClient：GET、重试、镜像回退、超时
+      net/http.ts           HttpClient：GET（重试/镜像回退/超时）与 requestRaw GET/POST（OAuth/Xbox/MC 服务用，不重试、返回状态码与响应体）
       net/downloader.ts     Downloader：流式下载、SHA1/256/512/MD5 校验、原子落盘、并发进度
       library/resourceLibrary.ts  内容寻址资源库（objects/<前两位>/<哈希>、index.json、usage.json、rebuildIndex）
       library/usage.ts      引用计数扫描（仅展示）
@@ -65,7 +71,7 @@ packages/
       launch/arguments.ts   参数规则展开与占位符替换
       launch/natives.ts     natives 目录规划与旧版 zip 解压（防路径穿越）
       launch/javaSelect.ts  Java 探测、选择与自动下载
-      launch/launcher.ts    GameLauncher：解析→校验→补全→选择 Java→构建命令→spawn
+      launch/launcher.ts    GameLauncher：解析→校验→补全→解析账号（离线/正版，经 resolveAuth 注入）→选择 Java→构建命令→spawn；日志命令经 redactCommand 脱敏
       server/*              服务端分发源（Paper Fill v3 / Purpur / Vanilla）与 ServerManager（EULA 显式确认）
       context.ts            LauncherContext：聚合全部服务并提供高层操作
     test/                   vitest 单测与本地 HTTP 路由的端到端集成测试（全部离线可跑）
@@ -77,7 +83,7 @@ packages/
     src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
     e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
-docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md
+docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）
 scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 ```
 
@@ -91,8 +97,10 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `materialize.test.ts`：复制/硬链接/符号链接（含回退）与复制↔共享切换、实验性开关门控。
   - `launch.test.ts`：参数替换、离线 UUID、Java 版本解析、26.4.1/Fabric 风格启动命令、natives 解压与路径穿越防护。
   - `server.test.ts` / `curseforge.test.ts`：EULA 模板与显式确认、服务端创建与哈希校验、CurseForge API Key 要求与解析。
-  - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth 生态（自定义 FetchLike 按 pathname 路由），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压。
-- 预期输出：`Test Files 9 passed (9)`，`Tests 83 passed (83)`。
+  - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
+  - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
+  - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
+- 预期输出：`Test Files 11 passed (11)`，`Tests 109 passed (109)`。
 - 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、两步确认开启实验性共享存储再关闭并校验 config.json、服务端新建弹窗加载真实版本/构建列表、资源库重建索引。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
@@ -102,21 +110,26 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - **错误信息必须人类可读**：`LauncherError(message, { code, suggestion })`；UI 以 toast 显示 message + “建议：suggestion”；CLI 输出 `错误：…` / `建议：…`。
 - **实验性共享存储默认关闭**（`config.json` 的 `experimentalSharedStorage=false`）。关闭时即使配置选择 `shared` 也强制走 `copy`；开启在 UI 中需两步确认并列出风险文案；关闭后实例在下一次校验/启动前自动恢复为真实副本（通过比较源/目标 inode 识别硬链接，绝不把链接误当副本）。
 - **引用计数仅用于展示**：`recomputeUsage` 在每次 Profile 变更/安装/启动前重扫；`library/objects` 从不因引用计数或“重建索引”被删除；`rebuildIndex` 只更新 `index.json`/`usage.json` 并把哈希不符的对象标记为 `verified:false`。
+- **正版账号（Microsoft 设备码）**：`config.account.type`（`offline` 默认 / `microsoft`）；第三方启动器必须自备 Azure 公共客户端应用的 `auth.msClientId`（或环境变量 `LUMEN_MS_CLIENT_ID`），不内置 Client ID；设备码流程只在微软官方页面输入账号密码，启动器不接触/不保存手机号或邮箱；`accounts.json` 只保存公开身份与 `plain:` 前缀密文令牌（文件权限尽量 0600）；启动日志与 `--dry-run` 打印的命令行必须经 `redactCommand` 把 `--accessToken` 等脱敏为 `***`；正版启动参数 `userType=msa`、真实 `--accessToken/--uuid/--xuid/--username`，令牌临近过期（30 分钟）自动刷新，凭据被撤销时返回 `MSA_RELOGIN_REQUIRED`。详细步骤与错误表见 `docs/MSA_LOGIN.md`。
+- **可修改目录**：数据目录（桌面端改：迁移/切换 + `<userData>/launcher-location.json` 指针 + 界面重载；环境变量 `LUMEN_DATA_DIR` 优先级最高，测试可用 `LUMEN_USER_DATA_DIR` 隔离 userData）；资源库目录 `config.libraryDir`（`switchLibraryDir({newDir, migrate})`，旧目录不删除；`library-dir` CLI 配置不自动迁移）；每个 Profile 的实例目录 `Profile.instanceDir`（非结构性修改，不使锁文件失效；新目录在下次启动校验时从资源库重新物化）。迁移用 `copyDirectory`（符号链接按原目标重建，硬链接复制为独立副本）。
+- **外观主题**：`config.appearance = { theme: dark|light|system, accent: emerald|blue|violet|amber|rose }`；App.tsx 根据配置设置 `<html data-theme data-accent>`，“跟随系统”监听 `prefers-color-scheme`；全部颜色走 `styles.css` 顶部 CSS 变量（`color-mix()` 派生强调色透明度）；语义色（`--green-* / --blue-* / --amber-* / --red-* / --purple-*`）不随强调色变化；修改 `:root` 定义时注意不要把字面量误替换成 `var(--accent)`（见 PITFALLS #15）。
 - **EULA 永不静默接受**：`ServerManager.create` 只写 `eula=false` 模板与 `server.properties` 模板；`acceptEula` 必须收到 `{confirmed:true}` 且 UI 中需勾选复选框；CLI 需 `--yes`。
 - **锁文件即 Profile**：`profiles/<id>.json` 固定字段顺序、pretty JSON，包含 `mods/resourcepacks` 的用户声明（含 `mode: auto|pinned`、`channel`、`pinnedVersionId`）与 `locked` 解析结果（生效版本、全部 classpath 库及哈希、资源索引、模组实际版本/哈希/URL）。修改声明字段后若解析失败，配置仍会保存但 `locked` 被移除，UI 会展示错误并允许展开手动覆盖。
 - **临时文件命名**：所有原子写使用 `*.tmp-<pid>-<random>`，避免并发写冲突。主进程中 `LauncherContext` 通过缓存的 Promise 单例初始化。
-- **前端不直接依赖 core 源码**：renderer 仅通过 `window.lumen.invoke/onEvent`（preload script + IPC）调用主进程；只从 `@lumen/core` 导入类型（`import type`，Vite 编译后擦除）。
+- **前端不直接依赖 core 的运行时值**：renderer 仅通过 `window.lumen.invoke/onEvent`（preload script + IPC）调用主进程；只从 `@lumen/core` 导入类型（`import type`，Vite 编译后擦除）；主题/强调色等枚举常量在 renderer 侧以字面量再声明，避免把 Node 模块打进浏览器包（PITFALLS #16）。
 
 ## 数据目录布局（默认 `%APPDATA%\LumenLauncher\data`，可由 `LUMEN_DATA_DIR` 覆盖）
 
 ```
-config.json                 用户配置（下载源、实验性开关、CurseForge Key、Java、账号、并发数）
-profiles/<id>.json          Profile 锁文件（人类可读 JSON）
+config.json                 用户配置（下载源、实验性开关、CurseForge Key、Java、账号类型/离线用户名、auth.msClientId、libraryDir、appearance、并发数）
+accounts.json               Microsoft 正版账号（公开身份 + plain: 前缀密文令牌；权限尽量 0600；不可分享）
+profiles/<id>.json          Profile 锁文件（人类可读 JSON；可含 instanceDir 自定义实例目录）
 library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）
 library/index.json          对象元数据（kind/name/source/size/verified…）
 library/usage.json          引用计数（hash → {count, profiles[]}，仅展示）
 meta/                       版本清单、版本 JSON、资源索引、加载器 profile 缓存、JRE 清单与运行时（meta/jre/）
-instances/<profileId>/      客户端实例（复制或共享的 libraries/ assets/ versions/ mods/ resourcepacks/ log4j2.xml natives/ logs/ .lumen/）
+instances/<profileId>/      客户端实例（复制或共享的 libraries/ assets/ versions/ mods/ resourcepacks/ log4j2.xml natives/ logs/ .lumen/；若 Profile 指定 instanceDir 则改为该目录）
+（<Electron userData>/launcher-location.json：数据目录指针，仅桌面端使用，不在数据目录内）
 servers/<serverId>/         服务端实例（server jar、server.properties、eula.txt、server.json），与客户端实例严格分离
 ```
 

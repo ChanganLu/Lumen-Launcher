@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -18,6 +17,7 @@ import type { PlatformInfo } from '../platform';
 import {
   buildLaunchCommand,
   createFeatures,
+  describeCommandForLog,
   flattenArguments,
   fullCommandLine,
   type AuthInfo,
@@ -67,13 +67,7 @@ export interface LaunchHandle {
   stop(): void;
 }
 
-export function offlineUuid(name: string): string {
-  const hash = crypto.createHash('md5').update(`OfflinePlayer:${name}`, 'utf8').digest();
-  hash[6] = (hash[6]! & 0x0f) | 0x30;
-  hash[8] = (hash[8]! & 0x3f) | 0x80;
-  const hex = hash.toString('hex');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+export { offlineUuid } from '../auth/offline';
 
 function requirementMatchesLock(req: Requirement, lock: { source: string; project: string; projectId?: string; mode: string; versionId: string; channel?: string }): boolean {
   if (lock.source !== req.source) return false;
@@ -115,6 +109,12 @@ export function lockMatchesProfile(profile: Profile): boolean {
   return checkList(profile.mods, lock.mods) && checkList(profile.resourcepacks, lock.resourcepacks);
 }
 
+export interface ResolvedLaunchAuth {
+  auth: AuthInfo;
+  /** 展示用账号描述（不包含任何令牌） */
+  label: string;
+}
+
 export interface GameLauncherOptions {
   dataDir: string;
   library: ResourceLibrary;
@@ -126,6 +126,8 @@ export interface GameLauncherOptions {
   platform: PlatformInfo;
   launcherVersion: string;
   launcherName?: string;
+  /** 解析启动使用的账号（离线账号或 Microsoft 正版账号，必要时自动刷新令牌） */
+  resolveAuth: () => Promise<ResolvedLaunchAuth>;
   logger?: Logger;
 }
 
@@ -143,6 +145,7 @@ export class GameLauncher {
   private readonly platform: PlatformInfo;
   private readonly launcherVersion: string;
   private readonly launcherName: string;
+  private readonly resolveAuth: () => Promise<ResolvedLaunchAuth>;
   private readonly logger: Logger;
   private readonly running = new Map<string, ChildProcess>();
 
@@ -157,6 +160,7 @@ export class GameLauncher {
     this.platform = options.platform;
     this.launcherVersion = options.launcherVersion;
     this.launcherName = options.launcherName ?? 'lumen-launcher';
+    this.resolveAuth = options.resolveAuth;
     this.logger = options.logger ?? silentLogger;
   }
 
@@ -250,7 +254,7 @@ export class GameLauncher {
     log(`[Lumen] 使用 Java ${java.version}（${java.path}）`);
 
     // 6. 构建参数
-    const layout = this.installer.layout(profile.id);
+    const layout = this.installer.layout(profile);
     const config = this.config();
     const features = createFeatures(profile);
     const env = createRuleEnvironment(this.platform, features);
@@ -259,14 +263,11 @@ export class GameLauncher {
     const logConfigPath = lock.logging ? path.join(layout.root, 'log4j2.xml') : undefined;
     const minMemoryMb = profile.java.minMemoryMb ?? config.java.defaultMinMemoryMb;
     const maxMemoryMb = Math.max(profile.java.maxMemoryMb ?? config.java.defaultMaxMemoryMb, minMemoryMb);
-    const auth: AuthInfo = {
-      playerName: config.account.username || 'Player',
-      uuid: offlineUuid(config.account.username || 'Player'),
-      accessToken: '0',
-      userType: 'legacy',
-      xuid: '',
-      clientId: '',
-    };
+    // 账号：离线账号或 Microsoft 正版账号（由 AuthService 解析，必要时刷新访问令牌）
+    emitState('preparing', { message: '准备账号凭据…' });
+    const resolvedAuth = await this.resolveAuth();
+    const auth: AuthInfo = resolvedAuth.auth;
+    log(`[Lumen] 使用${resolvedAuth.label}（UUID ${auth.uuid}）`);
     const commandInput: LaunchCommandInput = {
       profile,
       lock,
@@ -337,7 +338,7 @@ export class GameLauncher {
     writeLog(`[Lumen] 配置：${profile.name}（${profile.id}），MC ${lock.minecraft.version}，加载器 ${lock.loader.type}${lock.loader.version ? ` ${lock.loader.version}` : ''}`);
     writeLog(`[Lumen] Java：${java.version}（${java.path}）`);
     writeLog(`[Lumen] 游戏目录：${layout.root}`);
-    writeLog(`[Lumen] 命令：${command.map((p) => (/[\s"]/.test(p) ? JSON.stringify(p) : p)).join(' ')}`);
+    writeLog(`[Lumen] 命令：${describeCommandForLog(command)}`);
 
     emitState('launching', { message: '启动游戏进程…' });
     let child: ChildProcess;

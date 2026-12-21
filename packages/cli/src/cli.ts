@@ -5,19 +5,22 @@ import {
   LauncherError,
   createConsoleLogger,
   defaultDataDir,
+  describeCommandForLog,
   detectPlatform,
   errorMessage,
   loaderDisplayName,
   toUserFacingError,
+  type AccentColor,
   type JobProgress,
   type LauncherConfig,
   type LoaderType,
   type MirrorId,
   type Profile,
   type ServerType,
+  type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.1.0';
+const VERSION = '0.3.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -35,13 +38,15 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       列出 Minecraft 版本
   config [set <键> <值>]
       查看或修改配置（mirror / experimental-shared-storage / shared-method / curseforge-api-key /
-      java-path / auto-download-java / username / min-memory / max-memory / concurrency）
+      java-path / auto-download-java / username / account-type / ms-client-id / theme / accent /
+      library-dir / min-memory / max-memory / concurrency）
   profile list
   profile create --name <名称> --mc <版本> [--loader vanilla|fabric] [--loader-version <版本>] [--id <ID>]
   profile show <id>
   profile update <id> [--name] [--mc] [--loader] [--loader-version] [--strategy copy|shared]
                      [--min-memory N] [--max-memory N] [--extra-arg ARG]... [--width W --height H]
                      [--no-resolution] [--java-path <路径>]
+                     [--instance-dir <目录> | --reset-instance-dir]
   profile add-mod <id> <项目名> [--kind mod|resourcepack] [--source modrinth|curseforge]
                      [--channel release|beta|alpha] [--version-id <版本ID> --version-number <显示名>]
   profile remove-mod <id> <序号|项目名> [--kind mod|resourcepack]
@@ -52,6 +57,13 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   library rebuild-index
   java list
   java provision <component> [major]   下载 Mojang Java 运行时（如 java-runtime-delta 21）
+  account list
+  account login [--client-id <Azure应用ID>] [--expected-name <玩家名>] [--expected-uuid <UUID>] [--no-switch]
+      使用 Microsoft 设备码登录正版账号（需要先在 Azure 注册公共客户端应用，见 docs/MSA_LOGIN.md）
+  account use <账号ID|UUID|玩家名|offline>
+  account refresh [账号]
+  account remove <账号ID|UUID|玩家名>
+  account status
   server versions <paper|purpur|vanilla> [--limit N]
   server builds <paper|purpur> <MC版本>
   server create --name <名称> --type <paper|purpur|vanilla> --mc <版本> [--build <构建号>]
@@ -235,7 +247,12 @@ const CONFIG_KEYS: Record<string, string> = {
   'curseforge-api-key': 'curseForgeApiKey',
   'java-path': 'java.path（留空字符串清除）',
   'auto-download-java': 'java.autoDownloadRuntime (true | false)',
-  username: 'account.username',
+  username: 'account.username（离线玩家名）',
+  'account-type': 'account.type (offline | microsoft)',
+  'ms-client-id': 'auth.msClientId（Azure 应用 Client ID）',
+  theme: 'appearance.theme (dark | light | system)',
+  accent: 'appearance.accent (emerald | blue | violet | amber | rose)',
+  'library-dir': 'libraryDir（资源库目录；留空字符串恢复默认，不会自动迁移文件）',
   'min-memory': 'java.defaultMinMemoryMb',
   'max-memory': 'java.defaultMaxMemoryMb',
   concurrency: 'download.concurrency',
@@ -279,6 +296,25 @@ async function cmdConfig(ctx: LauncherContext, argv: string[]): Promise<void> {
         break;
       case 'username':
         patch = { account: { username: value } };
+        break;
+      case 'account-type':
+        if (value !== 'offline' && value !== 'microsoft') throw new CliError('account-type 只能是 offline 或 microsoft');
+        patch = { account: { type: value } };
+        break;
+      case 'ms-client-id':
+        patch = { auth: { msClientId: value } };
+        break;
+      case 'theme':
+        if (value !== 'dark' && value !== 'light' && value !== 'system') throw new CliError('theme 只能是 dark、light 或 system');
+        patch = { appearance: { theme: value as ThemeMode } };
+        break;
+      case 'accent':
+        if (!['emerald', 'blue', 'violet', 'amber', 'rose'].includes(value)) throw new CliError('accent 只能是 emerald、blue、violet、amber 或 rose');
+        patch = { appearance: { accent: value as AccentColor } };
+        break;
+      case 'library-dir':
+        patch = { libraryDir: value.trim() ? value.trim() : null };
+        console.log(value.trim() ? '已设置资源库目录（不会自动迁移文件：请手动移动 library 目录内容，或使用桌面端“目录设置 → 迁移”）。' : '已恢复默认资源库目录（<数据目录>/library）。');
         break;
       case 'min-memory':
         patch = { java: { defaultMinMemoryMb: Number(value) } };
@@ -358,10 +394,12 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
     return;
   }
   if (sub === 'update') {
-    const args = parseArgs(rest, { booleans: ['no-resolution'], multi: ['extra-arg'] });
+    const args = parseArgs(rest, { booleans: ['no-resolution', 'reset-instance-dir'], multi: ['extra-arg'] });
     const id = args.positional[0];
     if (!id) throw new CliError('用法：profile update <id> [选项]');
     const patch: Parameters<LauncherContext['updateProfile']>[1] = {};
+    if (bool(args, 'reset-instance-dir')) patch.instanceDir = null;
+    else if (str(args, 'instance-dir')) patch.instanceDir = nodePath.resolve(str(args, 'instance-dir')!);
     if (str(args, 'name')) patch.name = str(args, 'name');
     if (str(args, 'mc')) patch.minecraft = str(args, 'mc');
     if (str(args, 'loader') || str(args, 'loader-version')) {
@@ -464,7 +502,7 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
         `安装完成：策略 ${report.strategy}，共 ${report.totalFiles} 个文件（新下载 ${report.downloaded}，复用 ${report.skipped}，物化 ${report.materialized}，未变 ${report.unchanged}，移除过期 ${report.removed}），耗时 ${(report.durationMs / 1000).toFixed(1)}s`,
       );
       const profile = await ctx.getProfile(id);
-      console.log(`实例目录：${ctx.installer.layout(id).root}`);
+      console.log(`实例目录：${await ctx.getInstanceDir(id)}`);
       void profile;
     } catch (error) {
       printer.finish();
@@ -496,8 +534,8 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
         },
       });
       if (dryRun) {
-        console.log('\n[命令]');
-        console.log(handle.command.map((part) => (/[\s"]/.test(part) ? JSON.stringify(part) : part)).join(' '));
+        console.log('\n[命令]（访问令牌已脱敏为 ***）');
+        console.log(describeCommandForLog(handle.command));
         return;
       }
       printer.finish();
@@ -576,6 +614,116 @@ async function cmdJava(ctx: LauncherContext, argv: string[]): Promise<void> {
   console.log('已下载的 Mojang 运行时：');
   if (runtimes.length === 0) console.log('  （无）');
   for (const rt of runtimes) console.log(`  ${rt.component} ${rt.versionName} (Java ${rt.majorVersion}) → ${rt.javaPath}`);
+}
+
+async function resolveAccountRef(ctx: LauncherContext, ref: string): Promise<string> {
+  const { accounts } = await ctx.listAccounts();
+  const lower = ref.toLowerCase();
+  const norm = lower.replace(/-/g, '');
+  const found = accounts.find((a) => a.id.toLowerCase() === lower || a.uuid.replace(/-/g, '') === norm || a.name.toLowerCase() === lower);
+  if (!found) {
+    throw new LauncherError(`找不到账号「${ref}」`, {
+      code: 'ACCOUNT_NOT_FOUND',
+      suggestion: '运行 lumen account list 查看已登录的账号。',
+    });
+  }
+  return found.id;
+}
+
+async function cmdAccount(ctx: LauncherContext, argv: string[]): Promise<void> {
+  const sub = argv[0] ?? 'status';
+  const rest = argv.slice(1);
+  if (sub === 'list' || sub === 'status') {
+    const { accounts, activeAccountId } = await ctx.listAccounts();
+    const mode = ctx.config.account.type;
+    console.log(`当前账号模式：${mode === 'microsoft' ? 'Microsoft 正版账号' : '离线账号'}${mode === 'offline' ? `（${ctx.config.account.username}）` : ''}`);
+    const clientId = ctx.authService.getClientId();
+    console.log(`Microsoft 应用 Client ID：${clientId ? `${clientId.slice(0, 8)}…（已配置）` : '未配置（config set ms-client-id <ID>，或环境变量 LUMEN_MS_CLIENT_ID）'}`);
+    if (accounts.length === 0) {
+      console.log('已登录的 Microsoft 账号：（无）');
+      return;
+    }
+    console.log('已登录的 Microsoft 账号：');
+    for (const a of accounts) {
+      const active = a.id === activeAccountId ? ' [当前活跃]' : '';
+      const exp = a.minecraftTokenExpiresAt ? ` · 令牌到期 ${a.minecraftTokenExpiresAt}` : '';
+      console.log(`  ${a.name}  ${a.uuid}  xuid=${a.xuid ?? '—'}${active}${exp}`);
+    }
+    return;
+  }
+  if (sub === 'login') {
+    const args = parseArgs(rest, { booleans: ['no-switch'] });
+    const clientIdArg = str(args, 'client-id');
+    if (clientIdArg) {
+      await ctx.updateConfig({ auth: { msClientId: clientIdArg } });
+      ctx.logger.info('已保存 Microsoft 应用 Client ID 到配置');
+    }
+    const expectedName = str(args, 'expected-name');
+    const expectedUuid = str(args, 'expected-uuid');
+    const controller = new AbortController();
+    const onSigint = () => controller.abort();
+    process.once('SIGINT', onSigint);
+    try {
+      const info = await ctx.authService.startDeviceCode({ signal: controller.signal });
+      console.log('');
+      console.log(`请在浏览器中打开：${info.verificationUri}`);
+      console.log(`并输入设备码：${info.userCode}`);
+      console.log(`（设备码 ${Math.round(info.expiresInSeconds / 60)} 分钟内有效。登录在微软官方页面完成，启动器不会接触你的密码；按 Ctrl+C 可取消。）`);
+      console.log('');
+      const account = await ctx.authService.completeDeviceLogin(info, {
+        signal: controller.signal,
+        onStatus: (line) => console.log(`[account] ${line}`),
+        expected: expectedName || expectedUuid ? { name: expectedName, uuid: expectedUuid } : undefined,
+      });
+      console.log(`登录成功：${account.name}（UUID ${account.uuid}${account.xuid ? `，XUID ${account.xuid}` : ''}）`);
+      if (!bool(args, 'no-switch')) {
+        await ctx.updateConfig({ account: { type: 'microsoft' } });
+        console.log('已切换为使用该正版账号启动游戏。');
+      } else {
+        console.log('账号已保存并设为活跃 Microsoft 账号；当前启动仍使用原账号模式（--no-switch）。');
+      }
+    } finally {
+      process.removeListener('SIGINT', onSigint);
+    }
+    return;
+  }
+  if (sub === 'use') {
+    const target = rest[0];
+    if (!target) throw new CliError('用法：account use <账号ID|UUID|玩家名|offline>');
+    if (target.toLowerCase() === 'offline') {
+      await ctx.updateConfig({ account: { type: 'offline' } });
+      console.log(`已切换为离线账号：${ctx.config.account.username}`);
+      return;
+    }
+    const id = await resolveAccountRef(ctx, target);
+    await ctx.setActiveAccount(id);
+    await ctx.updateConfig({ account: { type: 'microsoft' } });
+    console.log(`已切换为 Microsoft 正版账号：${target}`);
+    return;
+  }
+  if (sub === 'refresh') {
+    const ref = rest[0];
+    let id: string;
+    if (ref) {
+      id = await resolveAccountRef(ctx, ref);
+    } else {
+      const { activeAccountId } = await ctx.listAccounts();
+      if (!activeAccountId) throw new CliError('没有活跃的 Microsoft 账号，请先运行 account login 或 account use');
+      id = activeAccountId;
+    }
+    const account = await ctx.authService.refreshAccount(id);
+    console.log(`已刷新账号 ${account.name}（${account.uuid}），新令牌到期时间：${account.minecraftTokenExpiresAt ?? '未知'}`);
+    return;
+  }
+  if (sub === 'remove') {
+    const ref = rest[0];
+    if (!ref) throw new CliError('用法：account remove <账号ID|UUID|玩家名>');
+    const id = await resolveAccountRef(ctx, ref);
+    const result = await ctx.removeAccount(id);
+    console.log(`已移除账号。剩余账号：${result.accounts.map((a) => a.name).join('、') || '（无）'}`);
+    return;
+  }
+  throw new CliError(`未知的 account 子命令：${sub}`);
 }
 
 async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
@@ -714,6 +862,9 @@ async function main(): Promise<number> {
       break;
     case 'java':
       await cmdJava(ctx, rest);
+      break;
+    case 'account':
+      await cmdAccount(ctx, rest);
       break;
     case 'server':
       await cmdServer(ctx, rest);

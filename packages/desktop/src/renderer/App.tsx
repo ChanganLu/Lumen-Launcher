@@ -102,6 +102,30 @@ export function App() {
     return next;
   }, []);
 
+  const refreshConfig = useCallback(async (): Promise<LauncherConfig> => {
+    const next = await call<LauncherConfig>('config.get');
+    setConfig(next);
+    return next;
+  }, []);
+
+  // 应用外观主题：data-theme（dark/light，system 跟随系统）+ data-accent（强调色）
+  const themeMode = config?.appearance.theme ?? 'dark';
+  const accentColor = config?.appearance.accent ?? 'emerald';
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: light)');
+    const apply = () => {
+      const effective = themeMode === 'system' ? (media.matches ? 'light' : 'dark') : themeMode;
+      document.documentElement.dataset.theme = effective;
+      document.documentElement.dataset.accent = accentColor;
+    };
+    apply();
+    if (themeMode === 'system') {
+      media.addEventListener('change', apply);
+      return () => media.removeEventListener('change', apply);
+    }
+    return undefined;
+  }, [themeMode, accentColor]);
+
   const clearLaunchRuntime = useCallback((profileId: string) => {
     setLaunchRuntime((prev) => {
       const next = { ...prev };
@@ -188,7 +212,14 @@ export function App() {
           {page === 'servers' ? <ServersPage progressMap={progressMap} /> : null}
           {page === 'library' ? <LibraryPage progressMap={progressMap} /> : null}
           {page === 'settings' ? (
-            <SettingsPage appInfo={appInfo} config={config} updateConfig={updateConfig} />
+            <SettingsPage
+              appInfo={appInfo}
+              config={config}
+              updateConfig={updateConfig}
+              refreshConfig={refreshConfig}
+              onConfigReplaced={setConfig}
+              progressMap={progressMap}
+            />
           ) : null}
         </main>
       </div>

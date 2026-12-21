@@ -1,9 +1,61 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（2026-12-21，版本 v0.2.0，分支 master）**
-> 本轮已完成内核 + CLI + Electron 桌面端 + 真实游戏启动验证。新会话请先读本节，再读下方原始需求与 `docs/AGENTS.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-21，版本 v0.3.0，分支 master）**
+> 新会话请先读本“v0.3.0 交接”节，再读下方 v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
 
-## 交接状态
+## v0.3.0 交接（本轮新增：正版账号登录、可修改文件/资源目录、颜色主题）
+
+### 本轮完成内容（均已通过类型检查、109 个测试与 E2E）
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| Microsoft 正版账号登录 | OAuth 2.0 **设备码流程**（`login.microsoftonline.com/consumers/oauth2/v2.0/{devicecode,token}`）→ Xbox Live `user/authenticate` → XSTS `xsts/authorize` → `authentication/login_with_xbox` → `entitlements/mcstore` → `minecraft/profile`；解析玩家名/UUID/XUID/皮肤；处理 pending/slow_down/expired/declined；XErr 错误码中文映射；refresh token 续期/轮换；多账号、活跃切换、移除；启动时令牌临近过期（30 分钟）自动刷新，凭据被撤销提示 `MSA_RELOGIN_REQUIRED` | `packages/core/src/auth/{accountStore,microsoft,minecraftAuth,authService,offline}.ts`、`net/http.ts`（新增 `requestRaw`） |
+| Client ID 配置 | 第三方启动器必须自备 Azure 公共客户端应用（**不内置、不复用他人 Client ID**）：`config.auth.msClientId` 或环境变量 `LUMEN_MS_CLIENT_ID`；未配置/无效（AADSTS700016/700038）给出中文错误 + 注册指引；桌面端“设置 → 账号”含 Client ID 输入与折叠步骤；`docs/MSA_LOGIN.md` 为完整注册与排错指南 | `docs/MSA_LOGIN.md`、`SettingsPage.tsx` 的 `AccountCard` |
+| 账号启动集成 | `config.account.type = offline | microsoft`；正版启动参数 `userType=msa`、真实 `--accessToken/--uuid/--xuid/--username`；**启动日志文件、界面日志与 CLI `--dry-run` 会把 `--accessToken` 等脱敏为 `***`**（`redactCommand`/`describeCommandForLog`）；`accounts.json` 只保存公开身份与 `plain:` 前缀密文令牌 | `launch/arguments.ts`、`launch/launcher.ts`、`context.ts` |
+| 桌面账号 UI | 离线/Microsoft 两个页签；账号列表（玩家名、UUID、XUID、活跃/当前启动徽标、令牌到期）支持设为活跃/刷新凭据/移除；「使用 Microsoft 登录」弹出设备码对话框（大号设备码、复制、打开微软页面、自动轮询、取消/重试、错误展示）；登录成功自动切换为 Microsoft 模式并刷新账号列表 | `SettingsPage.tsx`、`main.ts` IPC `auth.*` |
+| CLI 账号命令 | `account list|status|login [--client-id --expected-name --expected-uuid --no-switch]|use|refresh|remove`；`config set ms-client-id|account-type` | `packages/cli/src/cli.ts` |
+| 修改数据目录 | 桌面端「设置 → 目录与下载 → 更改目录…」：选择新目录、可选迁移全部现有数据（`copyDirectory`）或仅切换空配置；写 `<Electron userData>/launcher-location.json` 指针并重建上下文、界面自动 reload；禁止选当前数据目录的上级/子目录；游戏运行中拒绝切换；`LUMEN_DATA_DIR` 环境变量仍最高优先（测试用 `LUMEN_USER_DATA_DIR` 隔离 userData） | `main.ts`（`app.switchDataDir`、`dialog.pickDirectory`）、`core/src/fsutil.ts` |
+| 修改资源库目录 | `config.libraryDir`（默认 `<数据目录>/library`）；`LauncherContext.switchLibraryDir({newDir, migrate})` 迁移 library（对象/索引/计数）并切换根目录或恢复默认，旧目录不删除；桌面端弹窗 + 迁移进度；CLI `config set library-dir`（不自动迁移） | `context.ts`、`ResourceLibrary.setRoot`、`SettingsPage.tsx` |
+| 修改每配置实例（游戏）目录 | `Profile.instanceDir`（默认 `<数据目录>/instances/<id>`）；配置页“游戏与加载器 → 实例目录”显示路径、支持更改/恢复默认；非结构性修改（锁文件保持有效），新目录在下次启动/校验时从资源库重新物化；CLI `profile update <id> --instance-dir <目录> | --reset-instance-dir` | `profile/schema.ts`、`installer.ts`（`layout(profile)`）、`ProfileDetail.tsx` |
+| 颜色主题 | `config.appearance = { theme: dark|light|system, accent: emerald|blue|violet|amber|rose }`；桌面端「外观主题」卡片（三张主题预览 + 5 个强调色色板）点击立即生效并持久化；“跟随系统”监听 `prefers-color-scheme`；`styles.css` 全面 CSS 变量化（`color-mix` 派生透明度），浅色主题 + 强调色文字对比度修正；控制台/JSON 视图保持深色；CLI `config set theme|accent` | `App.tsx`（设置 `data-theme/data-accent`）、`styles.css`、`SettingsPage.tsx` 的 `AppearanceCard` |
+
+### 本轮验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**11 个测试文件 / 109 个测试全部通过**。新增：
+  - `packages/core/test/auth.test.ts`（本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求与轮询、pending/slow_down/expired/declined、XSTS XErr 2148916238、未拥有游戏、期望账号校验、AbortSignal 取消、XBL/XSTS/identityToken 请求体与请求头、账号保存、令牌复用/自动刷新/轮换/撤销重登、离线模式、多账号切换/移除、损坏账号文件、命令行脱敏）。
+  - `packages/core/test/fsutil.test.ts`（copyDirectory 递归/跳过/取消/自身与子目录保护/符号链接）。
+  - `integration.test.ts` 新增步骤 12（自定义实例目录物化 14 个文件并恢复默认）、13（资源库目录拒绝子目录、迁移切换、切回默认）、14（正版设备码登录 → accounts.json → dry-run 启动参数含真实令牌/UUID/玩家名且日志无令牌）。
+- **真实端点探测**：`LUMEN_MS_CLIENT_ID=<无效 GUID> lumen account login` 实际请求 `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`，确认 `AADSTS700016`（未注册的合法 GUID）与 `AADSTS700038`（格式无效）均映射为“Microsoft 应用 Client ID 无效或未启用公共客户端”并附 Azure 注册建议；旧 Xbox Live Client ID `00000000402b5328` 在该端点不可用。
+- 桌面端 `pnpm e2e`（全新临时目录，LUMEN_USER_DATA_DIR 隔离）通过：新建配置/添加 sodium/手动覆盖；**主题切换浅色+星蓝**（验证 `data-theme/data-accent` 与 config.json，截图后还原）；**账号切到 Microsoft 模式未配置 Client ID 时提示可读错误**并截图；两步确认开关实验性共享存储；服务端弹窗；**资源库目录迁移/恢复默认（IPC）**；**数据目录迁移（14 个文件 + launcher-location.json 指针）→ 界面重新加载后新数据目录生效**。
+- 真实数据巡检（`LUMEN_E2E_DATA_DIR=.dev-data`）新增深色/浅色两套主题截图（`packages/desktop/e2e/artifacts/real-*.png`）；`.dev-data` 中真实配置（MC 26.4.1 + Fabric + Sodium）仍可离线账号启动（dry-run 验证输出脱敏后的命令）。
+- 版本号升至 **0.3.0**（4 个 package.json、CLI/桌面/默认 launcherVersion/UA）。
+
+### 关于用户提供的账号信息（重要）
+
+- 用户在请求中提供了微软账号手机号、玩家名 `19tmn_Lu` 与 UUID `fc5ba3c3-161f-445f-b1ee-af45913384c6`。**手机号不需要也不应填入启动器**（登录只在微软官方页面输入），未写入代码、配置、测试或文档；玩家名/UUID 未硬编码进代码、测试或用户文档（测试使用中立的 `TestPlayer` / `11111111-2222-…`），仅在本交接文档中记录为你提供的期望账号。CLI 支持 `lumen account login --expected-name 19tmn_Lu --expected-uuid fc5ba3c3-161f-445f-b1ee-af45913384c6` 在登录后做校验（参数由用户在终端提供）。
+- **真实登录的最后一步需要用户本人操作**：注册自己的 Azure 应用（免费，见 `docs/MSA_LOGIN.md`）→ 把 Application (client) ID 填入 `lumen config set ms-client-id <ID>` 或桌面“设置 → 账号” → 点击“使用 Microsoft 登录” / 运行 `lumen account login` → 在打开微软页面的浏览器里输入设备码并用该账户登录同意。启动器不会、也不应接触 Microsoft 密码/验证码。
+- 已登录账号数据保存在 `<数据目录>/accounts.json`（当前为 `plain:` 前缀密文，请勿分享数据目录；后续可换成系统密钥库/DPAPI 的 `SecretCipher` 实现）。
+
+### 下一步建议（按优先级，更新自 v0.2.0）
+
+1. **完成真实正版登录验证**：用户提供 Azure Client ID 后，在桌面端/CLI 完成一次设备码授权，确认返回的玩家名/UUID 与 `19tmn_Lu` / `fc5ba3c3-161f-445f-b1ee-af45913384c6` 一致，并用该账号真实启动游戏到主菜单（代码路径已全部实现并用 mock 覆盖；启动参数 `--accessToken/--uuid/--xuid/--username` 已由集成测试验证）。
+2. **令牌存储加固**：为桌面端提供基于 `safeStorage`（Windows DPAPI）的 `SecretCipher` 并处理与 CLI 的互操作（或对 accounts.json 做 DPAPI 封装 + CLI 通过 PowerShell 解密），或提示用户设置文件权限。
+3. Forge / NeoForge 客户端安装与启动；Fabric/Forge 服务端；服务端运行控制。
+4. 桌面端“选择文件夹”原生对话框的人工/自动化（可用 Electron dialog mock 或 `--e2e` 注入路径）与目录迁移的磁盘空间检查、迁移后续清理选项。
+5. 主题细化：更多配色/自定义强调色、浅色主题下所有页面的细节打磨（目前已截图巡检设置与配置页，可继续检查服务端/资源库/弹窗/日志区域）。
+6. 其余同 v0.2.0：CurseForge 真 key 联调、macOS/Linux 实机验证、实例导出/导入、打包发布等。
+
+### v0.2.0 已知限制中本轮已解决/仍保留
+
+- 已解决：正版 Microsoft 登录（实现完成；真实账号授权需用户 Client ID，见上）；可修改数据目录/资源库目录/实例目录；颜色主题。
+- 仍保留：Forge/NeoForge 与 Fabric/Forge 服务端、CurseForge 真 key 联调、macOS/Linux 实机验证、桌面端打包安装程序、复制策略约 600MB/配置、离线账号在线功能不可用。
+
+---
+
+> **以下为上一轮交接（2026-12-21，版本 v0.2.0），保留作历史参考。**
+> 本轮（v0.2.0）完成了内核 + CLI + Electron 桌面端 + 真实游戏启动验证。
+
+## v0.2.0 交接（历史）
 
 ### 当前进度（已完成并验证）
 

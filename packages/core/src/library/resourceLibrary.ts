@@ -114,18 +114,48 @@ async function atomicWriteJson(file: string, data: unknown): Promise<void> {
  * 资源库永远不会自动删除对象。
  */
 export class ResourceLibrary {
-  readonly root: string;
-  readonly objectsDir: string;
-  readonly indexFile: string;
-  readonly usageFile: string;
+  private rootDir: string;
+  private objectsDirPath: string;
+  private indexFilePath: string;
+  private usageFilePath: string;
   private index: LibraryIndex | null = null;
   private indexDirty = false;
 
-  constructor(readonly dataDir: string) {
-    this.root = path.join(dataDir, 'library');
-    this.objectsDir = path.join(this.root, 'objects');
-    this.indexFile = path.join(this.root, 'index.json');
-    this.usageFile = path.join(this.root, 'usage.json');
+  constructor(
+    readonly dataDir: string,
+    rootDir?: string | null,
+  ) {
+    this.rootDir = rootDir ? path.resolve(rootDir) : path.join(dataDir, 'library');
+    this.objectsDirPath = path.join(this.rootDir, 'objects');
+    this.indexFilePath = path.join(this.rootDir, 'index.json');
+    this.usageFilePath = path.join(this.rootDir, 'usage.json');
+  }
+
+  get root(): string {
+    return this.rootDir;
+  }
+
+  get objectsDir(): string {
+    return this.objectsDirPath;
+  }
+
+  get indexFile(): string {
+    return this.indexFilePath;
+  }
+
+  get usageFile(): string {
+    return this.usageFilePath;
+  }
+
+  /** 切换资源库根目录（null 表示默认 <dataDir>/library）并重新加载该目录下的索引 */
+  async setRoot(rootDir: string | null): Promise<void> {
+    this.rootDir = rootDir ? path.resolve(rootDir) : path.join(this.dataDir, 'library');
+    this.objectsDirPath = path.join(this.rootDir, 'objects');
+    this.indexFilePath = path.join(this.rootDir, 'index.json');
+    this.usageFilePath = path.join(this.rootDir, 'usage.json');
+    this.index = null;
+    this.indexDirty = false;
+    await this.loadIndex();
   }
 
   objectPath(hash: string): string {

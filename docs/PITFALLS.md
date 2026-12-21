@@ -70,3 +70,37 @@
 
 - **备忘**：Node 20+ 的 `fetch` 响应体 `body` 是可异步迭代的 Web ReadableStream，下载器可直接 `for await (const chunk of response.body)` 流式写盘并同步哈希；`AbortSignal` 在 Node 24 支持 `abort(reason)`，超时可分别用“等待响应超时”与“idle 超时”两个计时器（头到达后切换为 idle 计时并每块重置）。
 - **测试**：`HttpClient`/`Downloader` 的 `fetchImpl` 可注入；集成测试通过按 pathname 重写到本地 `127.0.0.1` 测试服务器的 `FetchLike` 模拟整套外部 API，无需联网即可覆盖下载、重试、镜像回退、Mojang/Fabric/Modrinth 全链路。
+
+## 12. 第三方启动器的 Microsoft 登录必须自备 Azure Client ID
+
+- **现象**：想图省事用旧的 Xbox Live 客户端 ID `00000000402b5328` 走 `https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`，返回 401：`AADSTS700016: Application with identifier '00000000402b5328' was not found in the directory 'consumers'`。换成全零 GUID 返回 `AADSTS700038: ... is not a valid application identifier`。
+- **调查**：现行 MSA 登录使用 Entra ID v2 设备码流程，应用必须是注册在含个人账户目录中的“公共客户端”（`allowPublicClient`/“允许公共客户端流”= 是），且 `offline_access`/`offline` 范围需要公开客户端；开源启动器（如 axiom-launcher）也明确声明不要复用其 Client ID。没有“内置通用 Client ID”可用。
+- **避坑**：把 Client ID 做成用户配置（`config.auth.msClientId` 或环境变量 `LUMEN_MS_CLIENT_ID`），提供 `docs/MSA_LOGIN.md` 与界面内折叠步骤；错误映射的正则要同时覆盖 `AADSTS700016`、`AADSTS7000218`、`AADSTS700038`、`not a valid application identifier`、`invalid_client`、`unauthorized_client`、`not found in the directory`。请求范围使用 `XboxLive.signin offline_access`。
+
+## 13. Xbox Live / XSTS / Minecraft 令牌链的请求格式与错误体
+
+- **备忘**（均已在 mock 测试中校验请求体/请求头）：
+  - XBL：`POST https://user.auth.xboxlive.com/user/authenticate`，体 `{Properties:{AuthMethod:'RPS', SiteName:'user.auth.xboxlive.com', RpsTicket:'d=' + msaAccessToken}, RelyingParty:'http://auth.xboxlive.com', TokenType:'JWT'}`，头 `x-xbl-contract-version: 1`、`Accept: application/json`；响应 `Token` 与 `DisplayClaims.xui[0].{uhs,xid}`。
+  - XSTS：`POST https://xsts.auth.xboxlive.com/xsts/authorize`，体 `{Properties:{SandboxId:'RETAIL', UserTokens:[xblToken]}, RelyingParty:'rp://api.minecraftservices.com/', TokenType:'JWT'}`。失败时 HTTP 401 且**响应体含数字 `XErr`**（如 2148916233 无 Xbox 档案、2148916235 地区不可用、2148916236/6237 成人验证、2148916238 未成年需家庭组），必须读取响应体做中文提示而不是只报 401。
+  - MC 登录：`POST https://api.minecraftservices.com/authentication/login_with_xbox`，体 `{identityToken: 'XBL3.0 x=' + uhs + ';' + xstsToken}` → `access_token`（约 24h）与 `expires_in`；随后 `GET /entitlements/mcstore` 与 `GET /minecraft/profile`（404 表示未购买或未创建档案）。
+  - 设备码轮询：`authorization_pending` 继续等待、`slow_down` 把间隔 +5s、`expired_token`/`bad_verification_code` 提示过期、`authorization_declined` 提示取消；刷新 `invalid_grant`（或 AADSTS70000/70008/50173 等）映射为“凭据过期或被撤销，请重新登录”。
+- **实现细节**：OAuth/Xbox 接口需要读取 4xx 响应体，`HttpClient` 为此新增 `requestRaw('GET'|'POST', url, body, opts)`：不重试、不改写镜像、返回 `{status, ok, data, text}`；超时与 `AbortSignal` 取消需统一映射（预取消返回 `MSA_CANCELLED` 而非底层 `CANCELLED`）。
+
+## 14. 启动日志与 `--dry-run` 会泄露正版访问令牌
+
+- **现象**：启动器把完整命令行写入 `logs/lumen-launch-*.log`（`[Lumen] 命令：...`），CLI `--dry-run` 也直接打印 `handle.command`。离线账号的 `--accessToken 0` 无所谓，但正版令牌一旦写入日志/被截图就是可冒用的凭据（有效期最长 24h）。
+- **避坑**：新增 `redactCommand()` / `describeCommandForLog()`：把 `--accessToken`、`--session`、`--authAccessToken` 后的参数值替换为 `***`；日志、UI 日志与 CLI dry-run 打印一律走脱敏版本；`LaunchHandle.command` 仍保留真实值用于 spawn 与测试断言。`accounts.json` 只存令牌与公开身份，不存密码/手机号/邮箱；`.dev-data`、日志、E2E 产物均在 gitignore 中。
+
+## 15. 主题 CSS 变量自引用 + 浅色主题强调文字对比度
+
+- **现象**：实现多强调色时先用脚本写入新版 `:root { --accent: #35d07f; --accent-strong: #2bb96f; ... --accent-text: #c9ffe4; }`，随后又全局把 `#35d07f` 等十六进制替换成 `var(--accent)` 等 → `:root` 里出现 `--accent: var(--accent)` 循环引用，变量在计算时失效。结果：深色主题下主按钮（`linear-gradient(..., var(--accent-bright), var(--accent-strong))`）整条背景变成透明/黑色、开关轨道变黑、侧栏激活项失去强调色；而切换到显式写死字面量的 `[data-accent='blue']` 时又完全正常，容易误判为“只有默认色坏了”。另外浅色主题里 `--accent-text` 仍是深色主题的浅色值（#c9ffe4 等），导致浅色背景上选中的导航/页签文字几乎不可见。
+- **避坑**：变量定义处必须保持字面量（先替换再写入 `:root`，或跳过定义行）；为浅色主题按强调色分别覆盖 `--accent-text` 为深色；语义色（--green-*/--red-* 等）不要再被 accent 的批量替换波及（`--green-bg` 恰好在替换范围内会被改成 accent 的 color-mix）。验证手段：E2E 分别截图深色与浅色两套主题目检，并检查 `--accent` 等变量在计算样式中确实有值。
+
+## 16. 桌面端 renderer 不能引用 core 的运行时导出
+
+- **现象/约束**：renderer 通过 Vite 打包到浏览器环境，只能从 `@lumen/core` 使用 `import type`；若导入 core 的运行时值（如主题/强调色常量表），Vite 会把 core 源码（牵连 `node:fs`/`node:crypto`）拉进浏览器包导致构建失败或运行异常。
+- **避坑**：枚举/常量在 renderer 侧用字面量再声明一份（`THEME_OPTIONS`、`ACCENT_OPTIONS`），类型仍从 core 以 `import type` 共享；主进程通过 IPC 校验/持久化取值（`sanitizeConfig` 会纠正非法值）。
+
+## 17. 数据目录迁移与链接：复制目录时的取舍
+
+- **备忘**：迁移数据目录/资源库使用 `copyDirectory`：普通文件与硬链接按内容复制为独立副本；符号链接优先按原目标重建（若目标已随迁移失效，实例校验会发现“物化方式不符/缺失”，在下次启动前按当前策略重新物化，因此不会破坏可用性）；Windows 无权限创建符号链接时回退为复制目标内容。迁移后旧目录保留（不删除数据），`launcher-location.json` 指针写在 Electron `userData` 下，`LUMEN_DATA_DIR` 环境变量优先级最高（测试用 `LUMEN_USER_DATA_DIR` 覆盖 userData 以使数据目录切换可自动化）。

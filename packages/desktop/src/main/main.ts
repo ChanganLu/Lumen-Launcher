@@ -1,15 +1,19 @@
-import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   LauncherContext,
+  LauncherError,
   MIRRORS,
+  copyDirectory,
   defaultDataDir,
   detectPlatform,
+  isSubPath,
   silentLogger,
   toUserFacingError,
   type ConfigPatch,
   type CreateProfileInput,
+  type DeviceCodeInfo,
   type JobHooks,
   type ProjectKind,
   type ServerType,
@@ -17,11 +21,21 @@ import {
 import type { ApiResult, LumenEvent } from '../shared/api';
 
 app.setName('LumenLauncher');
-const APP_VERSION = '0.1.0';
+// 测试/多环境时可覆盖 Electron 的 userData 目录（用于存放“当前数据目录”指针文件）
+if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
+  app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
+}
+const APP_VERSION = '0.3.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
+let currentDataDir: string | null = null;
 const runningJobs = new Map<string, AbortController>();
+interface PendingLogin {
+  info: DeviceCodeInfo;
+  controller: AbortController;
+}
+const pendingLogins = new Map<string, PendingLogin>();
 
 function sendEvent(event: LumenEvent): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -36,17 +50,64 @@ function jobHooks(jobId?: string, kind: 'install' | 'launch' | 'server' = 'insta
   };
 }
 
+function locationFilePath(): string {
+  return path.join(app.getPath('userData'), 'launcher-location.json');
+}
+
+/** 解析当前数据目录：环境变量 LUMEN_DATA_DIR > userData 中的指针文件 > 测试用 LUMEN_USER_DATA_DIR/data > 平台默认目录 */
+async function resolveCurrentDataDir(): Promise<string> {
+  if (currentDataDir) return currentDataDir;
+  const fromEnv = process.env.LUMEN_DATA_DIR?.trim();
+  if (fromEnv) {
+    currentDataDir = path.resolve(fromEnv);
+    return currentDataDir;
+  }
+  try {
+    const raw = JSON.parse(await fsp.readFile(locationFilePath(), 'utf8')) as { dataDir?: unknown };
+    if (typeof raw.dataDir === 'string' && raw.dataDir.trim()) {
+      currentDataDir = path.resolve(raw.dataDir.trim());
+      return currentDataDir;
+    }
+  } catch {
+    /* 尚无指针文件 */
+  }
+  if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
+    currentDataDir = path.join(app.getPath('userData'), 'data');
+    return currentDataDir;
+  }
+  currentDataDir = defaultDataDir();
+  return currentDataDir;
+}
+
+async function openContextFor(dataDir: string): Promise<LauncherContext> {
+  return LauncherContext.open({
+    dataDir,
+    platform: detectPlatform(),
+    launcherVersion: APP_VERSION,
+    logger: silentLogger,
+  });
+}
+
 function requireContext(): Promise<LauncherContext> {
   // 并发 IPC 请求共享同一次初始化，避免重复读写 config.json 等初始化竞态
   if (!ctxPromise) {
-    ctxPromise = LauncherContext.open({
-      dataDir: defaultDataDir(),
-      platform: detectPlatform(),
-      launcherVersion: APP_VERSION,
-      logger: silentLogger,
+    ctxPromise = resolveCurrentDataDir().then((dataDir) => openContextFor(dataDir));
+    ctxPromise.catch(() => {
+      ctxPromise = null;
     });
   }
   return ctxPromise;
+}
+
+async function buildAppInfo(context: LauncherContext) {
+  return {
+    version: APP_VERSION,
+    platform: process.platform,
+    runtimePlatformKey: context.platform.runtimePlatformKey,
+    dataDir: context.dataDir,
+    defaultMirror: MIRRORS.official.id,
+    mirrors: Object.values(MIRRORS).map((m) => ({ id: m.id, label: m.label, description: m.description })),
+  };
 }
 
 interface IpcParams {
@@ -62,14 +123,116 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
   const context = await requireContext();
   switch (method) {
     case 'app.info':
-      return {
-        version: APP_VERSION,
-        platform: process.platform,
-        runtimePlatformKey: context.platform.runtimePlatformKey,
-        dataDir: context.dataDir,
-        defaultMirror: MIRRORS.official.id,
-        mirrors: Object.values(MIRRORS).map((m) => ({ id: m.id, label: m.label, description: m.description })),
+      return buildAppInfo(context);
+    case 'dialog.pickDirectory': {
+      const dialogOptions = {
+        title: typeof params.title === 'string' ? params.title : '选择文件夹',
+        defaultPath: typeof params.defaultPath === 'string' ? params.defaultPath : undefined,
+        properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[],
       };
+      const result = mainWindow ? await dialog.showOpenDialog(mainWindow, dialogOptions) : await dialog.showOpenDialog(dialogOptions);
+      if (result.canceled || result.filePaths.length === 0) return null;
+      return result.filePaths[0]!;
+    }
+    case 'app.switchDataDir': {
+      const newDirRaw = asString(params.newDir, 'newDir');
+      const newDir = path.resolve(newDirRaw);
+      const migrate = params.migrate !== false;
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      const oldDir = context.dataDir;
+      const { profiles } = await context.listProfiles();
+      if (profiles.some((p) => context.gameLauncher.isRunning(p.id))) {
+        throw new LauncherError('游戏正在运行中，无法切换数据目录', {
+          code: 'DATA_DIR_BUSY',
+          suggestion: '请先关闭正在运行的游戏，然后再切换数据目录。',
+        });
+      }
+      if (path.resolve(oldDir) === newDir) {
+        return { info: await buildAppInfo(context), migrated: false, files: 0 };
+      }
+      if (isSubPath(oldDir, newDir) || isSubPath(newDir, oldDir)) {
+        throw new LauncherError('新的数据目录不能是当前数据目录的上级或子目录', {
+          code: 'DATA_DIR_INVALID',
+          suggestion: '请选择其它目录（例如另一个磁盘上的文件夹）。',
+        });
+      }
+      let files = 0;
+      let migrated = false;
+      if (migrate) {
+        sendEvent({ type: 'progress', jobId, progress: { jobId, phase: 'datadir', label: '正在迁移数据目录…' } });
+        const result = await copyDirectory(oldDir, newDir, {
+          onProgress: (p) => {
+            sendEvent({ type: 'progress', jobId, progress: { jobId, phase: 'datadir', label: '正在迁移数据目录…', done: p.files, bytesDone: p.bytes } });
+          },
+        });
+        files = result.files;
+        migrated = true;
+      } else {
+        await fsp.mkdir(newDir, { recursive: true });
+      }
+      await fsp.mkdir(app.getPath('userData'), { recursive: true });
+      await fsp.writeFile(locationFilePath(), JSON.stringify({ dataDir: newDir }, null, 2), 'utf8');
+      // 重新初始化内核上下文（新目录拥有自己的 config.json / accounts.json / profiles / library 等）
+      currentDataDir = newDir;
+      ctxPromise = null;
+      const newContext = await requireContext();
+      sendEvent({ type: 'progress', jobId, progress: { jobId, phase: 'datadir', label: `数据目录已切换（迁移 ${files} 个文件）`, done: 1, total: 1 } });
+      return { info: await buildAppInfo(newContext), migrated, files };
+    }
+    case 'library.switchDir': {
+      const newDir = typeof params.newDir === 'string' && params.newDir.trim() ? params.newDir.trim() : null;
+      const migrate = params.migrate !== false;
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      const result = await context.switchLibraryDir({ newDir, migrate, hooks: jobHooks(jobId) });
+      return { config: result.config, migrated: result.migrated, files: result.files, bytes: result.bytes };
+    }
+    case 'auth.accounts':
+      return context.listAccounts();
+    case 'auth.startDeviceCode': {
+      const info = await context.authService.startDeviceCode();
+      const flowId = `login-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      pendingLogins.set(flowId, { info, controller: new AbortController() });
+      return { flowId, info };
+    }
+    case 'auth.completeLogin': {
+      const flowId = asString(params.flowId, 'flowId');
+      const pending = pendingLogins.get(flowId);
+      if (!pending) {
+        throw new LauncherError('登录会话不存在或已结束', {
+          code: 'LOGIN_FLOW_NOT_FOUND',
+          suggestion: '请重新点击“使用 Microsoft 登录”。',
+        });
+      }
+      try {
+        const account = await context.authService.completeDeviceLogin(pending.info, { signal: pending.controller.signal });
+        // 登录成功后自动切换为使用正版账号启动
+        await context.updateConfig({ account: { type: 'microsoft' } });
+        return account;
+      } finally {
+        pendingLogins.delete(flowId);
+      }
+    }
+    case 'auth.cancelLogin': {
+      const flowId = asString(params.flowId, 'flowId');
+      const pending = pendingLogins.get(flowId);
+      if (pending) {
+        pending.controller.abort();
+        pendingLogins.delete(flowId);
+      }
+      return { ok: true };
+    }
+    case 'auth.refresh': {
+      const id = asString(params.id, 'id');
+      return context.refreshAccount(id);
+    }
+    case 'auth.setActive': {
+      const id = typeof params.id === 'string' && params.id ? params.id : null;
+      return context.setActiveAccount(id);
+    }
+    case 'auth.remove': {
+      const id = asString(params.id, 'id');
+      return context.removeAccount(id);
+    }
     case 'config.get':
       return context.config;
     case 'config.update':
@@ -171,7 +334,7 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
     }
     case 'profiles.instanceDir': {
       const id = asString(params.id, 'id');
-      const dir = context.installer.layout(id).root;
+      const dir = await context.getInstanceDir(id);
       await fsp.mkdir(dir, { recursive: true });
       return dir;
     }

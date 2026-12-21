@@ -25,6 +25,7 @@ export function serializeProfile(profile: Profile): string {
     java: profile.java,
     resolution: profile.resolution ?? null,
     storage: profile.storage,
+    instanceDir: profile.instanceDir,
     createdAt: profile.createdAt,
     updatedAt: profile.updatedAt,
   };

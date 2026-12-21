@@ -11,9 +11,9 @@ const artifactsDir = path.join(here, 'artifacts');
 await fsp.mkdir(artifactsDir, { recursive: true });
 
 const reuseDataDir = process.env.LUMEN_E2E_DATA_DIR ? path.resolve(process.env.LUMEN_E2E_DATA_DIR) : null;
-const dataDir = reuseDataDir ?? (await fsp.mkdtemp(path.join(os.tmpdir(), 'lumen-e2e-')));
+const tempRoot = reuseDataDir ?? (await fsp.mkdtemp(path.join(os.tmpdir(), 'lumen-e2e-')));
+const dataDir = reuseDataDir ?? path.join(tempRoot, 'data');
 const runName = reuseDataDir ? 'real' : 'smoke';
-const interactive = !reuseDataDir;
 
 const pageErrors = [];
 const consoleErrors = [];
@@ -30,11 +30,22 @@ async function shot(page, name) {
   log(`截图：${file}`);
 }
 
+// 全新冒烟：仅通过 LUMEN_USER_DATA_DIR 指定应用配置目录（初始数据目录 = <userData>/data），以便测试“更改数据目录”；
+// 真实数据巡检：用 LUMEN_DATA_DIR 直接复用现有数据目录。
+const childEnv = { ...process.env };
+if (reuseDataDir) {
+  delete childEnv.LUMEN_USER_DATA_DIR;
+  childEnv.LUMEN_DATA_DIR = reuseDataDir;
+} else {
+  delete childEnv.LUMEN_DATA_DIR;
+  childEnv.LUMEN_USER_DATA_DIR = tempRoot;
+}
+
 log(`数据目录：${dataDir}`);
 const app = await electron.launch({
   executablePath: electronPath,
   args: [path.join(desktopRoot, 'out', 'main.cjs')],
-  env: { ...process.env, LUMEN_DATA_DIR: dataDir },
+  env: childEnv,
 });
 let window;
 try {
@@ -55,7 +66,6 @@ try {
     await window.waitForSelector('[data-testid="profile-detail-name"]');
     await window.waitForTimeout(400);
     await shot(window, 'profile-detail');
-    // 展开 sodium 手动覆盖
     const toggle = await window.$('[data-testid="override-toggle-mod-0"]');
     if (toggle) {
       await toggle.click();
@@ -64,7 +74,6 @@ try {
       await shot(window, 'manual-override');
       await toggle.click();
     }
-    // 滚动到锁文件摘要
     await window.evaluate(() => {
       const el = document.querySelector('[data-testid="lock-summary-card"]');
       el?.scrollIntoView({ block: 'start' });
@@ -79,8 +88,34 @@ try {
 
     await window.click('[data-testid="nav-settings"]');
     await window.waitForSelector('[data-testid="mirror-card"]');
-    await window.waitForTimeout(600);
+    await window.waitForTimeout(700);
     await shot(window, 'settings');
+    await window.evaluate(() => {
+      const el = document.querySelector('[data-testid="account-card"]');
+      el?.scrollIntoView({ block: 'start' });
+    });
+    await window.waitForTimeout(300);
+    await shot(window, 'account');
+    // 浅色主题 + 星蓝强调色巡检（不落盘：通过界面点击后用设置还原）
+    await window.evaluate(() => window.scrollTo(0, 0));
+    await window.evaluate(() => {
+      const el = document.querySelector('[data-testid="appearance-card"]');
+      el?.scrollIntoView({ block: 'start' });
+    });
+    await window.click('[data-testid="theme-light"]');
+    await window.click('[data-testid="accent-blue"]');
+    await window.waitForFunction(() => document.documentElement.dataset.theme === 'light' && document.documentElement.dataset.accent === 'blue');
+    await window.waitForTimeout(300);
+    await shot(window, 'settings-light-blue');
+    await window.click('[data-testid="nav-profiles"]');
+    await window.waitForSelector('[data-testid="profile-detail-name"]');
+    await window.waitForTimeout(300);
+    await shot(window, 'profile-light-blue');
+    await window.click('[data-testid="nav-settings"]');
+    await window.waitForSelector('[data-testid="appearance-card"]');
+    await window.click('[data-testid="theme-dark"]');
+    await window.click('[data-testid="accent-emerald"]');
+    await window.waitForFunction(() => document.documentElement.dataset.theme === 'dark' && document.documentElement.dataset.accent === 'emerald');
 
     await window.click('[data-testid="nav-servers"]');
     await window.waitForSelector('.page');
@@ -131,13 +166,47 @@ try {
     await shot(window, 'mod-override-panel');
     await window.click('[data-testid="override-toggle-mod-0"]');
 
-    // 4. 设置：开启实验性共享存储需要两步确认
+    // 4. 设置：默认下载源、外观主题、账号卡片（未配置 Client ID 的可读错误）
     await window.click('[data-testid="nav-settings"]');
     await window.waitForSelector('[data-testid="mirror-card"]');
     await window.waitForTimeout(900);
     await shot(window, 'settings');
     const officialChecked = await window.isChecked('[data-testid="mirror-official"]');
     if (!officialChecked) throw new Error('默认下载源应为 Mojang 官方源');
+
+    // 4.1 修改颜色主题：浅色 + 星蓝，实时生效并写入 config.json
+    await window.click('[data-testid="theme-light"]');
+    await window.click('[data-testid="accent-blue"]');
+    await window.waitForFunction(() => document.documentElement.dataset.theme === 'light' && document.documentElement.dataset.accent === 'blue');
+    await window.waitForTimeout(400);
+    await shot(window, 'settings-light-blue');
+    let cfgRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+    if (cfgRaw.appearance?.theme !== 'light' || cfgRaw.appearance?.accent !== 'blue') throw new Error('主题设置未写入 config.json');
+    log('主题切换：浅色 + 星蓝已生效并持久化');
+    await window.click('[data-testid="nav-profiles"]');
+    await window.waitForSelector('[data-testid="profile-detail-name"]');
+    await window.waitForTimeout(300);
+    await shot(window, 'profile-light-blue');
+    await window.click('[data-testid="nav-settings"]');
+    await window.waitForSelector('[data-testid="appearance-card"]');
+    await window.click('[data-testid="theme-dark"]');
+    await window.click('[data-testid="accent-emerald"]');
+    await window.waitForFunction(() => document.documentElement.dataset.theme === 'dark' && document.documentElement.dataset.accent === 'emerald');
+
+    // 4.2 账号：Microsoft 正版（未配置 Client ID 时给出可读错误）
+    await window.click('[data-testid="account-mode-microsoft"]');
+    await window.waitForSelector('[data-testid="ms-client-id-input"]');
+    await window.click('[data-testid="ms-login-btn"]');
+    await window.waitForFunction(() => Array.from(document.querySelectorAll('.toast-error .toast-message')).some((el) => (el.textContent ?? '').includes('尚未配置 Microsoft 应用 Client ID')), { timeout: 15000 });
+    await window.waitForSelector('[data-testid="account-card"]');
+    await shot(window, 'account-microsoft');
+    log('正版账号：未配置 Client ID 时提示了可读错误');
+    await window.click('[data-testid="account-mode-offline"]');
+    await window.waitForSelector('[data-testid="account-username"]');
+    cfgRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+    if (cfgRaw.account?.type !== 'offline') throw new Error('切回离线账号后 config.json 中 account.type 应为 offline');
+
+    // 5. 实验性共享存储：开启需要两步确认
     await window.click('[data-testid="experimental-toggle"]');
     await window.waitForSelector('[data-testid="experimental-step1-next"]');
     await shot(window, 'experimental-warning-1');
@@ -151,17 +220,16 @@ try {
     await window.waitForSelector('[data-testid="experimental-badge"]', { timeout: 10000 });
     await window.waitForSelector('[data-testid="experimental-warning"]');
     await shot(window, 'experimental-enabled');
-    // 关闭（需要确认弹窗）
     await window.click('[data-testid="experimental-toggle"]');
     await window.waitForSelector('.modal .modal-footer .btn-primary');
     await window.click('.modal .modal-footer .btn-primary');
     await window.waitForFunction(() => !document.querySelector('[data-testid="experimental-badge"]'), { timeout: 10000 });
     await shot(window, 'experimental-disabled');
-    const configRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
-    if (configRaw.experimentalSharedStorage !== false) throw new Error('关闭后 config.json 中 experimentalSharedStorage 应为 false');
+    cfgRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+    if (cfgRaw.experimentalSharedStorage !== false) throw new Error('关闭后 config.json 中 experimentalSharedStorage 应为 false');
     log('实验性共享存储：两步确认开启、确认关闭，config.json 已恢复 false');
 
-    // 5. 服务端页：新建弹窗加载版本列表
+    // 6. 服务端页：新建弹窗加载版本列表
     await window.click('[data-testid="nav-servers"]');
     await window.waitForSelector('[data-testid="new-server-btn"]');
     await shot(window, 'servers-empty');
@@ -175,24 +243,59 @@ try {
     await shot(window, 'server-create-dialog');
     await window.click('.modal-footer .btn:not(.btn-primary)');
 
-    // 6. 资源库页：空库 + 重建索引
+    // 7. 资源库页：空库 + 重建索引
     await window.click('[data-testid="nav-library"]');
     await window.waitForSelector('[data-testid="rebuild-index-btn"]');
     await window.click('[data-testid="rebuild-index-btn"]');
     await window.waitForTimeout(1200);
     await shot(window, 'library-empty');
 
-    // 7. 回到配置页，确认列表与详情仍正常
-    await window.click('[data-testid="nav-profiles"]');
-    await window.waitForSelector('[data-testid="profile-row-ui-smoke"]');
-    await window.waitForSelector('[data-testid="profile-detail-name"]');
-    log('回到配置页正常');
+    // 8. 更改资源库目录（迁移）与恢复默认 —— 原生文件夹选择框无法自动化，这里直接调用同一 IPC 验证逻辑
+    const movedLib = path.join(tempRoot, 'library-moved');
+    const libResult = await window.evaluate(async (dir) => {
+      return await window.lumen.invoke('library.switchDir', { newDir: dir, migrate: true, jobId: 'e2e-libdir' });
+    }, movedLib);
+    if (!libResult.ok || libResult.result.config.libraryDir !== movedLib || !libResult.result.migrated) {
+      throw new Error(`切换资源库目录失败：${JSON.stringify(libResult)}`);
+    }
+    log(`资源库目录已迁移到 ${movedLib}（${libResult.result.files} 个文件）`);
+    const resetResult = await window.evaluate(async () => {
+      return await window.lumen.invoke('library.switchDir', { newDir: null, migrate: true, jobId: 'e2e-libreset' });
+    });
+    if (!resetResult.ok || resetResult.result.config.libraryDir !== null) {
+      throw new Error(`恢复默认资源库目录失败：${JSON.stringify(resetResult)}`);
+    }
+
+    // 9. 更改数据目录（迁移并重新加载）
+    const movedData = path.join(tempRoot, 'data-moved');
+    const switchResult = await window.evaluate(async (dir) => {
+      return await window.lumen.invoke('app.switchDataDir', { newDir: dir, migrate: true, jobId: 'e2e-datadir' });
+    }, movedData);
+    if (!switchResult.ok) throw new Error(`切换数据目录失败：${JSON.stringify(switchResult)}`);
+    if (switchResult.result.info.dataDir !== movedData || !switchResult.result.migrated) throw new Error('切换数据目录返回值不正确');
+    const pointer = JSON.parse(await fsp.readFile(path.join(tempRoot, 'launcher-location.json'), 'utf8'));
+    if (pointer.dataDir !== movedData) throw new Error('launcher-location.json 指针未更新');
+    await fsp.access(path.join(movedData, 'config.json'));
+    await fsp.access(path.join(movedData, 'profiles', 'ui-smoke.json'));
+    log(`数据目录已迁移到 ${movedData}（${switchResult.result.files} 个文件），指针文件已更新`);
+    await window.reload();
+    await window.waitForSelector('.app-shell', { timeout: 30000 });
+    await window.waitForSelector('[data-testid="profile-row-ui-smoke"]', { timeout: 15000 });
+    const newDataDirShown = await window.evaluate(async () => {
+      const res = await window.lumen.invoke('app.info');
+      return res.ok ? res.result.dataDir : null;
+    });
+    if (newDataDirShown !== movedData) throw new Error(`重新加载后应用仍使用旧数据目录：${newDataDirShown}`);
+    await window.click('[data-testid="profile-row-ui-smoke"]');
+    await window.waitForSelector('[data-testid="instance-dir-value"]');
+    await shot(window, 'after-data-dir-switch');
+    log('重新加载后使用新的数据目录，配置已迁移');
   }
 } finally {
   await app.close().catch(() => undefined);
   if (!reuseDataDir) {
-    if (process.env.LUMEN_E2E_KEEP) log(`保留测试数据目录：${dataDir}`);
-    else await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+    if (process.env.LUMEN_E2E_KEEP) log(`保留测试数据目录：${tempRoot}`);
+    else await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 

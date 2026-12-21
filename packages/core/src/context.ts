@@ -7,6 +7,10 @@ import {
   type ConfigPatch,
   type LauncherConfig,
 } from './config/config';
+import { AuthService, type AccountListResult, type DeviceLoginOptions } from './auth/authService';
+import type { DeviceCodeInfo } from './auth/microsoft';
+import type { PublicAccount } from './auth/accountStore';
+import { copyDirectory, isSubPath } from './fsutil';
 import { cfLoaderName, cfLoaderType, CurseForgeClient, CF_CLASS_RESOURCE_PACKS, CF_CLASS_MODS, type CfFile, type CfMod } from './curseforge/client';
 import { errorMessage, LauncherError, toUserFacingError, type UserFacingError } from './errors';
 import { FabricService, type FabricLoaderEntry } from './loaders/fabric';
@@ -112,6 +116,15 @@ export interface ProfilePatch {
   java?: Partial<Profile['java']>;
   resolution?: { width: number; height: number } | null;
   storage?: { strategy: 'copy' | 'shared' };
+  /** 自定义实例（游戏）目录；null 或空字符串表示恢复默认 <数据目录>/instances/<id> */
+  instanceDir?: string | null;
+}
+
+export interface SwitchLibraryDirOptions {
+  /** 迁移现有资源库内容（复制 library 目录）到新位置 */
+  migrate?: boolean;
+  newDir: string | null;
+  hooks?: JobHooks;
 }
 
 export interface CreateProfileInput {
@@ -150,6 +163,7 @@ export class LauncherContext {
   readonly gameLauncher: GameLauncher;
   readonly serverProviders: ServerProviders;
   readonly servers: ServerManager;
+  readonly authService: AuthService;
 
   private readonly fetchImpl?: FetchLike;
 
@@ -157,7 +171,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.1.0';
+    this.launcherVersion = options.launcherVersion ?? '0.3.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -211,6 +225,12 @@ export class LauncherContext {
       platform: this.platform,
       logger: this.logger,
     });
+    this.authService = new AuthService({
+      dataDir: this.dataDir,
+      http: this.http,
+      config: () => this.config,
+      logger: this.logger,
+    });
     this.gameLauncher = new GameLauncher({
       dataDir: this.dataDir,
       library: this.library,
@@ -222,6 +242,7 @@ export class LauncherContext {
       platform: this.platform,
       launcherVersion: this.launcherVersion,
       launcherName: this.launcherName,
+      resolveAuth: () => this.authService.resolveLaunchAuth(),
       logger: this.logger,
     });
     this.serverProviders = new ServerProviders({ http: this.http, mojang: this.mojang, logger: this.logger });
@@ -254,12 +275,12 @@ export class LauncherContext {
     const dataDir = path.resolve(options.dataDir);
     await fsp.mkdir(dataDir, { recursive: true });
     const config = await loadConfig(dataDir);
-    const library = new ResourceLibrary(dataDir);
+    const library = new ResourceLibrary(dataDir, config.libraryDir);
     await library.loadIndex();
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.1.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.3.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -269,7 +290,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.1.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.3.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -282,11 +303,103 @@ export class LauncherContext {
   }
 
   async updateConfig(patch: ConfigPatch): Promise<LauncherConfig> {
+    const previousLibraryDir = this.config.libraryDir;
     const next = applyConfigPatch(this.config, patch);
     await saveConfig(this.dataDir, next);
     this.config = next;
     this.downloader = this.createDownloader();
+    if ((next.libraryDir ?? null) !== (previousLibraryDir ?? null)) {
+      // 资源库根目录变化：切换并重新加载对应目录的索引（不删除旧目录中的任何对象）
+      await this.library.setRoot(next.libraryDir);
+    }
     return next;
+  }
+
+  /**
+   * 切换资源库目录（可同时迁移现有内容）：把旧 library 目录内容复制到新位置（或恢复默认），
+   * 然后更新配置并切换资源库根目录。旧目录中的文件不会被删除。
+   */
+  async switchLibraryDir(options: SwitchLibraryDirOptions): Promise<{ config: LauncherConfig; migrated: boolean; files: number; bytes: number }> {
+    const currentRoot = this.library.root;
+    const defaultRoot = path.join(this.dataDir, 'library');
+    const targetRoot = options.newDir && options.newDir.trim() ? path.resolve(options.newDir.trim()) : defaultRoot;
+    if (path.resolve(currentRoot) !== targetRoot && isSubPath(currentRoot, targetRoot)) {
+      throw new LauncherError('新的资源库目录不能是当前资源库目录的子目录', {
+        code: 'LIBRARY_DIR_INVALID',
+        suggestion: '请选择其它目录（例如另一个磁盘上的文件夹）。',
+      });
+    }
+    let files = 0;
+    let bytes = 0;
+    let migrated = false;
+    if (path.resolve(currentRoot) !== targetRoot && options.migrate) {
+      options.hooks?.onProgress?.({ jobId: options.hooks?.jobId, phase: 'library', label: '正在迁移资源库文件…' });
+      const result = await copyDirectory(currentRoot, targetRoot, {
+        signal: options.hooks?.signal,
+        onProgress: (p) => {
+          options.hooks?.onProgress?.({
+            jobId: options.hooks?.jobId,
+            phase: 'library',
+            label: '正在迁移资源库文件…',
+            done: p.files,
+            bytesDone: p.bytes,
+          });
+        },
+      });
+      files = result.files;
+      bytes = result.bytes;
+      migrated = true;
+      options.hooks?.onProgress?.({
+        jobId: options.hooks?.jobId,
+        phase: 'library',
+        label: `资源库已迁移：${result.files} 个文件（${(result.bytes / 1048576).toFixed(1)} MB）`,
+        done: result.files,
+        total: result.files,
+        bytesDone: result.bytes,
+        bytesTotal: result.bytes,
+      });
+    }
+    const libraryDir = targetRoot === defaultRoot ? null : targetRoot;
+    const config = await this.updateConfig({ libraryDir });
+    return { config, migrated, files, bytes };
+  }
+
+  /** 读取 Profile 当前生效的实例目录 */
+  async getInstanceDir(profileId: string): Promise<string> {
+    const profile = await this.profiles.get(profileId);
+    return this.installer.layout(profile).root;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 正版账号（Microsoft 设备码登录）
+  // ---------------------------------------------------------------------------
+
+  async listAccounts(): Promise<AccountListResult> {
+    return this.authService.listAccounts();
+  }
+
+  async startMsDeviceCode(options?: { signal?: AbortSignal }): Promise<DeviceCodeInfo> {
+    return this.authService.startDeviceCode(options);
+  }
+
+  async completeMsDeviceLogin(info: DeviceCodeInfo, options?: DeviceLoginOptions): Promise<PublicAccount> {
+    return this.authService.completeDeviceLogin(info, options);
+  }
+
+  async refreshAccount(id: string): Promise<PublicAccount> {
+    return this.authService.refreshAccount(id);
+  }
+
+  async setActiveAccount(id: string | null): Promise<AccountListResult> {
+    return this.authService.setActiveAccount(id);
+  }
+
+  async removeAccount(id: string): Promise<AccountListResult> {
+    return this.authService.removeAccount(id);
+  }
+
+  async describeActiveAccount() {
+    return this.authService.describeActiveAccount();
   }
 
   // ---------------------------------------------------------------------------
@@ -367,6 +480,7 @@ export class LauncherContext {
       java: patch.java !== undefined ? { ...existing.java, ...patch.java } : existing.java,
       resolution: patch.resolution !== undefined ? patch.resolution : existing.resolution,
       storage: patch.storage !== undefined ? patch.storage : existing.storage,
+      instanceDir: patch.instanceDir !== undefined ? (patch.instanceDir ?? undefined) : existing.instanceDir,
       locked: structural ? undefined : existing.locked,
     };
     const next = normalizeProfile(merged, { id });

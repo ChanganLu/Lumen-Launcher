@@ -268,7 +268,7 @@ export function ProfileDetail(props: ProfileDetailProps) {
         ) : null}
       </div>
 
-      <GameSettingsCard profile={profile} onReload={onReload} />
+      <GameSettingsCard profile={profile} appInfo={appInfo} onReload={onReload} />
       <RequirementSection profile={profile} config={config} kind="mod" onReload={onReload} />
       <RequirementSection profile={profile} config={config} kind="resourcepack" onReload={onReload} />
       <JavaSettingsCard profile={profile} config={config} onReload={onReload} />
@@ -318,8 +318,27 @@ export function ProfileDetail(props: ProfileDetailProps) {
   );
 }
 
-function GameSettingsCard({ profile, onReload }: { profile: Profile; onReload: () => Promise<void> }) {
+function GameSettingsCard({ profile, appInfo, onReload }: { profile: Profile; appInfo: AppInfo; onReload: () => Promise<void> }) {
   const toast = useToast();
+  const [instanceDirOpen, setInstanceDirOpen] = useState(false);
+  const [resetDirConfirm, setResetDirConfirm] = useState(false);
+  const [resettingDir, setResettingDir] = useState(false);
+  const currentInstanceDir = profile.instanceDir ?? joinPath(appInfo.dataDir, 'instances', profile.id);
+
+  const resetInstanceDir = async () => {
+    setResettingDir(true);
+    try {
+      await call<Profile>('profiles.update', { id: profile.id, patch: { instanceDir: null }, jobId: `instreset-${newJobId()}` });
+      toast.success('已恢复默认实例目录');
+      setResetDirConfirm(false);
+    } catch (error) {
+      toast.error(error, '恢复默认实例目录失败');
+      setResetDirConfirm(false);
+    } finally {
+      setResettingDir(false);
+      await onReload();
+    }
+  };
   const [editing, setEditing] = useState(false);
   const [mcVersion, setMcVersion] = useState(profile.minecraft);
   const [loaderType, setLoaderType] = useState<LoaderType>(profile.loader.type);
@@ -439,8 +458,22 @@ function GameSettingsCard({ profile, onReload }: { profile: Profile; onReload: (
             <span className="kv-value">{lock ? `Java ${lock.minecraft.java.majorVersion}（${lock.minecraft.java.component ?? '自定义'}）` : '解析后确定'}</span>
           </div>
           <div className="kv">
-            <span className="kv-label">实例目录</span>
-            <span className="kv-value mono">instances/{profile.id}</span>
+            <span className="kv-label">
+              实例目录 {profile.instanceDir ? <Badge tone="purple">自定义</Badge> : <Badge>默认</Badge>}
+            </span>
+            <span className="kv-value mono" data-testid="instance-dir-value">
+              {currentInstanceDir}
+            </span>
+            <div className="inline-row" style={{ marginTop: 6 }}>
+              <button className="btn btn-small" onClick={() => setInstanceDirOpen(true)} data-testid="change-instance-dir-btn">
+                更改目录…
+              </button>
+              {profile.instanceDir ? (
+                <button className="btn btn-small btn-ghost-danger" onClick={() => setResetDirConfirm(true)} data-testid="reset-instance-dir-btn">
+                  恢复默认
+                </button>
+              ) : null}
+            </div>
           </div>
         </div>
       ) : (
@@ -508,7 +541,116 @@ function GameSettingsCard({ profile, onReload }: { profile: Profile; onReload: (
           </div>
         </div>
       )}
+      {instanceDirOpen ? (
+        <InstanceDirModal
+          profile={profile}
+          currentDir={currentInstanceDir}
+          onClose={() => setInstanceDirOpen(false)}
+          onChanged={async () => {
+            setInstanceDirOpen(false);
+            await onReload();
+          }}
+        />
+      ) : null}
+      {resetDirConfirm ? (
+        <ConfirmDialog
+          title="恢复默认实例目录"
+          confirmLabel="恢复默认"
+          busy={resettingDir}
+          message={
+            <>
+              确认将「{profile.name}」的实例目录恢复为默认位置 <span className="mono">{joinPath(appInfo.dataDir, 'instances', profile.id)}</span>？自定义目录中的文件不会被删除；若默认目录中的文件不完整，下次启动前会从资源库重新物化。
+            </>
+          }
+          onConfirm={() => void resetInstanceDir()}
+          onCancel={() => setResetDirConfirm(false)}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function InstanceDirModal({
+  profile,
+  currentDir,
+  onClose,
+  onChanged,
+}: {
+  profile: Profile;
+  currentDir: string;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [picked, setPicked] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const choose = async () => {
+    try {
+      const dir = await call<string | null>('dialog.pickDirectory', { title: '选择实例（游戏）目录', defaultPath: currentDir });
+      if (dir) setPicked(dir);
+    } catch (error) {
+      toast.error(error, '选择目录失败');
+    }
+  };
+
+  const confirm = async () => {
+    if (!picked || busy) return;
+    setBusy(true);
+    try {
+      await call<Profile>('profiles.update', { id: profile.id, patch: { instanceDir: picked }, jobId: `inst-${newJobId()}` });
+      toast.success('已更新实例目录：下次安装/启动前会在新目录重新物化所需文件');
+      await onChanged();
+    } catch (error) {
+      toast.error(error, '更新实例目录失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="更改实例（游戏）目录"
+      width={600}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button className="btn btn-primary" onClick={() => void confirm()} disabled={!picked || busy} data-testid="confirm-instance-dir-btn">
+            {busy ? '保存中…' : '确认更改'}
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid" data-testid="instance-dir-modal">
+        <div className="field">
+          <span className="field-label">当前实例目录</span>
+          <div className="picked-path">{currentDir}</div>
+        </div>
+        <div className="field">
+          <span className="field-label">新的实例目录（游戏目录：mods / resourcepacks / saves / libraries / assets 都会保存在这里）</span>
+          <div className="inline-row">
+            <button className="btn" onClick={() => void choose()} disabled={busy} data-testid="pick-instance-dir-btn">
+              选择文件夹…
+            </button>
+            {picked ? (
+              <div className="picked-path grow" data-testid="picked-instance-dir">
+                {picked}
+              </div>
+            ) : (
+              <span className="muted small">尚未选择</span>
+            )}
+          </div>
+        </div>
+        <div className="banner banner-info">
+          更改后旧目录不会被自动删除；下次启动或校验时会在新目录从资源库重新物化全部文件（复制或共享只读对象，取决于存储策略与实验性开关），期间会显示进度。锁文件与已选模组版本保持不变。
+        </div>
+      </div>
+    </Modal>
   );
 }
 
