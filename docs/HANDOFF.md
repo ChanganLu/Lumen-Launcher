@@ -6,13 +6,13 @@
 ## v0.3.1 排障更新：真实正版登录被 `login_with_xbox` 403 拒绝（根因：Client ID 白名单）
 
 - **用户反馈**：用户在 Azure 注册了自己的 Client ID；Microsoft 页面提示“你现在已登录到 Lumen Launcher”，但启动器报登录失败；同一账号在 HMCL 可正常登录正版。
-- **定位过程**：检查 `%APPDATA%\LumenLauncher\data`（`config.json` 已有用户填写的 `auth.msClientId`、`account.type=microsoft`、主题 light/blue，无 `accounts.json`）；Node fetch 直连 3 个下游端点可达；对照 HMCL `auth/microsoft/MicrosoftService.java` 与 `OAuth.java`，scope/RpsTicket/XSTS/identityToken 格式一致。为桌面端补上 `<数据目录>/logs/launcher.log` 文件日志与各阶段日志后，用用户已保存的 Client ID 运行 `lumen account login --expected-name 19tmn_Lu --expected-uuid fc5ba3c3-161f-445f-b1ee-af45913384c6` 让用户完成一次设备码授权，得到真实日志：
+- **定位过程**：检查 `%APPDATA%\LumenLauncher\data`（`config.json` 已有用户填写的 `auth.msClientId`、`account.type=microsoft`、主题 light/blue，无 `accounts.json`）；Node fetch 直连 3 个下游端点可达；对照 HMCL `auth/microsoft/MicrosoftService.java` 与 `OAuth.java`，scope/RpsTicket/XSTS/identityToken 格式一致。为桌面端补上 `<数据目录>/logs/launcher.log` 文件日志与各阶段日志后，用用户已保存的 Client ID 运行 `lumen account login --expected-name <用户期望的玩家名> --expected-uuid <用户期望的 UUID>` 让用户完成一次设备码授权，得到真实日志：
   - 设备码获取/轮询成功（用户授权后拿到 Microsoft 令牌，scope=XboxLive.signin）
   - Xbox Live `user/authenticate` 成功；XSTS `xsts/authorize` 成功
   - `POST https://api.minecraftservices.com/authentication/login_with_xbox` → **HTTP 403** `{"errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo for more information"}`
 - **根因**：Minecraft Services 对可调用其认证接口的 Entra 应用 Client ID 实行 **allowlist**，新注册的 Azure 应用默认不在名单内，与 Entra 配置（账户类型、公共客户端流、重定向 URI、API 权限）无关。HMCL 可用是因为它使用自己早已获批的 Client ID。官方指引为 <https://aka.ms/AppRegInfo>（= <https://help.minecraft.net/hc/en-us/articles/16254801392141>）：按页面提交应用审批表单（Microsoft Q&A 2026-08 获批案例给出的表单入口为 `https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=v4j5cvGGr0GRqy180BHbR-ajEQ1td1ROpz00KtS8Gd5UNVpPTkVLNFVROVQxNkdRMEtXVjNQQjdXVC4u`，提交后收到 Mojang Enforcement 邮件确认加入 allow list；审批不保证通过且需等待；另有案例被指到 Xbox Developer / ID@Xbox）。不要复用 HMCL 等其它启动器的 Client ID。
 - **代码改动（v0.3.1）**：`MinecraftAuthChain.loginWithXbox` 识别 403 `Invalid app registration` → 抛 `MC_APP_NOT_ALLOWLISTED`，message 说明已通过微软登录/Xbox/XSTS，suggestion 引导 `aka.ms/AppRegInfo` 审批流程并可继续用离线账号；`MicrosoftAuthChain`/`MicrosoftOAuthClient` 支持注入 Logger；桌面端 `main.ts` 增加 `createDesktopLogger(dataDir)` 写入 `<数据目录>/logs/launcher.log`（≤2MB 轮转，不含令牌）；`auth.test.ts` 新增 403 白名单映射用例（现共 110 个测试）；`docs/MSA_LOGIN.md` 增加“HTTP 403 Invalid app registration（Client ID 白名单）”专节与错误表条目；`docs/PITFALLS.md` 第 18 条。
-- **当前状态/下一步**：等待用户决定是否通过官方表单申请白名单（或提供已获批的 Client ID）；获批前真实正版登录在最后一步必然 403，离线账号与其余功能不受影响。获批后无需改代码：在 设置→账号 或 `lumen account login` 用同一 Client ID 重试即可；成功后可用 `--expected-name/--expected-uuid` 或桌面账号卡片核对玩家名/UUID 是否与 `19tmn_Lu` / `fc5ba3c3-161f-445f-b1ee-af45913384c6` 一致，再真实启动。用户数据目录中 `account.type` 仍为 `microsoft`（登录未成功故未保存账号），需要时可切回离线。
+- **当前状态/下一步**：等待用户决定是否通过官方表单申请白名单（或提供已获批的 Client ID）；获批前真实正版登录在最后一步必然 403，离线账号与其余功能不受影响。获批后无需改代码：在 设置→账号 或 `lumen account login` 用同一 Client ID 重试即可；成功后可用 `--expected-name/--expected-uuid` 或桌面账号卡片核对玩家名/UUID 是否与用户期望值一致（具体值由用户提供，不写入仓库），再真实启动。用户数据目录中 `account.type` 仍为 `microsoft`（登录未成功故未保存账号），需要时可切回离线。
 - **提醒**：不要把“403 Invalid app registration”再误判为网络/账号问题；也不再向用户建议复用其它启动器的 Client ID。桌面端日志已可用，后续排障请先看 `<数据目录>/logs/launcher.log`。
 
 ## v0.3.0 交接（本轮新增：正版账号登录、可修改文件/资源目录、颜色主题）
@@ -44,13 +44,13 @@
 
 ### 关于用户提供的账号信息（重要）
 
-- 用户在请求中提供了微软账号手机号、玩家名 `19tmn_Lu` 与 UUID `fc5ba3c3-161f-445f-b1ee-af45913384c6`。**手机号不需要也不应填入启动器**（登录只在微软官方页面输入），未写入代码、配置、测试或文档；玩家名/UUID 未硬编码进代码、测试或用户文档（测试使用中立的 `TestPlayer` / `11111111-2222-…`），仅在本交接文档中记录为你提供的期望账号。CLI 支持 `lumen account login --expected-name 19tmn_Lu --expected-uuid fc5ba3c3-161f-445f-b1ee-af45913384c6` 在登录后做校验（参数由用户在终端提供）。
+- 用户拥有一个正版 Minecraft 账号（期望的玩家名与 UUID 由用户提供，**不写入仓库**；测试使用中立的 `TestPlayer` / `11111111-2222-…`）。用户曾提供微软账号手机号作为账户说明——**手机号不需要也不应填入启动器**（登录只在微软官方页面输入），未写入任何代码、配置、测试或文档。CLI 支持 `lumen account login --expected-name <期望玩家名> --expected-uuid <期望 UUID>` 在登录后做校验（参数由用户在终端提供）。
 - **真实登录的最后一步需要用户本人操作**：注册自己的 Azure 应用（免费，见 `docs/MSA_LOGIN.md`）→ 把 Application (client) ID 填入 `lumen config set ms-client-id <ID>` 或桌面“设置 → 账号” → 点击“使用 Microsoft 登录” / 运行 `lumen account login` → 在打开微软页面的浏览器里输入设备码并用该账户登录同意。启动器不会、也不应接触 Microsoft 密码/验证码。
 - 已登录账号数据保存在 `<数据目录>/accounts.json`（当前为 `plain:` 前缀密文，请勿分享数据目录；后续可换成系统密钥库/DPAPI 的 `SecretCipher` 实现）。
 
 ### 下一步建议（按优先级，更新自 v0.2.0）
 
-1. **完成真实正版登录验证**：用户提供 Azure Client ID 后，在桌面端/CLI 完成一次设备码授权，确认返回的玩家名/UUID 与 `19tmn_Lu` / `fc5ba3c3-161f-445f-b1ee-af45913384c6` 一致，并用该账号真实启动游戏到主菜单（代码路径已全部实现并用 mock 覆盖；启动参数 `--accessToken/--uuid/--xuid/--username` 已由集成测试验证）。
+1. **完成真实正版登录验证**：用户提供 Azure Client ID 后，在桌面端/CLI 完成一次设备码授权，确认返回的玩家名/UUID 与用户期望值一致，并用该账号真实启动游戏到主菜单（代码路径已全部实现并用 mock 覆盖；启动参数 `--accessToken/--uuid/--xuid/--username` 已由集成测试验证）。
 2. **令牌存储加固**：为桌面端提供基于 `safeStorage`（Windows DPAPI）的 `SecretCipher` 并处理与 CLI 的互操作（或对 accounts.json 做 DPAPI 封装 + CLI 通过 PowerShell 解密），或提示用户设置文件权限。
 3. Forge / NeoForge 客户端安装与启动；Fabric/Forge 服务端；服务端运行控制。
 4. 桌面端“选择文件夹”原生对话框的人工/自动化（可用 Electron dialog mock 或 `--e2e` 注入路径）与目录迁移的磁盘空间检查、迁移后续清理选项。

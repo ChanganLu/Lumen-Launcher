@@ -1,35 +1,82 @@
 # Lumen Launcher
 
-Minecraft Java 版启动器（Windows 优先，内核可跨平台）：配置（Profile）与可读锁文件、按内容寻址的资源库、带哈希校验与镜像回退的自动下载、实验性共享存储（硬链接/符号链接，默认关闭）、引用计数仅用于展示，以及游戏启动与服务端管理（Paper / Purpur / Vanilla）。
+**Lumen Launcher** is a **personal, non-commercial, educational** Minecraft: Java Edition launcher written in TypeScript (cross-platform Node.js core + command-line interface + Electron desktop UI).
 
-- 内核：`packages/core`（TypeScript，纯 Node，跨平台；含 11 个测试文件 109 个单元/集成测试）
-- 命令行：`packages/cli`（`lumen`）
-- 桌面端：`packages/desktop`（Electron + React + Vite，Windows 优先）
-- 文档：[docs/AGENTS.md](docs/AGENTS.md)（构建/测试/目录约定）、[docs/MSA_LOGIN.md](docs/MSA_LOGIN.md)（正版登录 Azure Client ID 注册指引）、[docs/PITFALLS.md](docs/PITFALLS.md)（踩坑）、[CHANGELOG.md](CHANGELOG.md)、[docs/HANDOFF.md](docs/HANDOFF.md)
+> **Personal learning project.** This is a solo hobby project created for learning and experimentation (TypeScript/Node.js, Electron, Minecraft's Java Edition launch process, OAuth device-code sign-in, content-addressed storage, download integrity verification). It is **not** a commercial product, is **not affiliated with or endorsed by Mojang Studios or Microsoft**, and is **not distributed for profit**. There is no telemetry, no advertising, and no data collection. The source code is public for transparency and for application-registration review.
 
-## 快速开始
+- Author: an individual developer (GitHub: [ChanganLu](https://github.com/ChanganLu))
+- Repository: <https://github.com/ChanganLu/Lumen-Launcher>
+- Reviewer notes (API usage, data handling, where to find the relevant code): [docs/APP_REVIEW.md](docs/APP_REVIEW.md)
 
-```bash
-pnpm install          # 首次安装依赖（.npmrc 已配置 Electron 镜像）
-pnpm typecheck        # 类型检查
-pnpm test             # 内核单元/集成测试（离线可跑）
-pnpm build            # 构建 CLI 与桌面端
-pnpm start            # 启动桌面端（需先 build）
-pnpm example:minimal  # 最小示例：MC 26.4.1 + Fabric + Sodium，自动下载并启动到主菜单
+## Why this app uses Microsoft / Xbox Live / Minecraft APIs
+
+To let a player launch Minecraft: Java Edition that they already own, Lumen Launcher implements the same standard sign-in flow used by the official launcher and other open-source launchers:
+
+1. **Microsoft identity platform (OAuth 2.0 device-code flow)** — `login.microsoftonline.com/consumers/oauth2/v2.0/devicecode` and `/token` with scopes `XboxLive.signin offline_access`. The user opens Microsoft's official page in a browser, enters a one-time device code and signs in there. **The launcher never sees or handles the user's Microsoft password, phone number or email.**
+2. **Xbox Live / XSTS** — `user.auth.xboxlive.com/user/authenticate` and `xsts.auth.xboxlive.com/xsts/authorize` (relying party `rp://api.minecraftservices.com/`) to obtain an Xbox identity token for the signed-in account.
+3. **Minecraft Services** — `api.minecraftservices.com/authentication/login_with_xbox` to obtain the Minecraft session token required to launch the game, then `entitlements/mcstore` and `minecraft/profile` to verify game ownership and read the player's name, UUID and skin. These tokens are passed to the locally installed Java game process only.
+
+The launcher uses its **own self-registered Azure public client application** (Application/client ID). For personal accounts, `login_with_xbox` requires the app registration to be on Mojang's allowlist; this project's own client ID has been submitted for review. No other launcher's client ID is reused.
+
+Other network access is limited to public, official content APIs used to download files the user explicitly requests for their own use: Mojang version metadata and asset/library servers, Fabric Meta/Maven, the Modrinth API, the CurseForge API (only with the user's own API key), the PaperMC Fill API and the Purpur API. **No Minecraft assets or game files are included in this repository.**
+
+## Features
+
+- **Profiles with readable lockfiles** (`profiles/<id>.json`): Minecraft version, loader (Vanilla / Fabric), mods and resource packs, JVM options, manual overrides.
+- **Content-addressed resource library** (`library/objects/<xx>/<hash>`): game client, libraries, assets, mods, resource packs and server jars are stored once by hash; usage counts are display-only and never trigger automatic deletion.
+- **Verified downloads**: SHA1/SHA256/SHA512/MD5 verification depending on the source, retries, and automatic fallback between Mojang's official servers and the BMCLAPI mirror.
+- **Mods & resource packs**: Modrinth (search, versions, required dependencies, release/beta/alpha channels) and CurseForge (requires the user's own `x-api-key`). Naming a project auto-selects the newest matching release version; the selected concrete version is shown and can be overridden manually.
+- **Microsoft account sign-in**: device-code flow, Xbox Live → XSTS → Minecraft token chain, automatic token refresh, multiple accounts. Offline accounts remain available for local testing. Access tokens are redacted from logs.
+- **Game launch**: builds classpath/JVM/game arguments from the version JSON, plans natives directories, selects or downloads a suitable Java runtime, validates the instance before launch and repairs missing/corrupt files from the resource library.
+- **Servers**: creates Paper (Fill v3 API), Purpur or Vanilla server instances in a directory separate from client instances, verifies the downloaded jar, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation.
+- **Experimental shared storage** (off by default): hard links / symbolic links into the resource library, gated behind a two-step confirmation with explicit risk text; turning it off restores real file copies.
+- **Directories & themes**: configurable data directory, library directory and per-profile instance directory; dark/light/system themes with five accent colors.
+
+## Repository layout
+
+```
+packages/core        @lumen/core — platform-independent launcher core (no Electron dependency)
+  src/auth           Microsoft device-code OAuth, Xbox Live/XSTS/Minecraft token chain, account store
+  src/library        content-addressed resource library, materialization strategies, installer
+  src/mojang         version manifest/JSON, rules, asset index, Java runtime
+  src/modrinth, src/curseforge, src/loaders/fabric, src/server, src/launch, src/profile
+  test               110 unit/integration tests (vitest, offline with local mock servers)
+packages/cli         @lumen/cli — command-line interface (Profile / library / Java / account / server)
+packages/desktop     @lumen/desktop — Electron + React desktop UI (Profiles / Servers / Library / Settings)
+docs/                reviewer notes, architecture/build notes, pitfalls, changelog, handoff notes
+scripts/             minimal example script
 ```
 
-## 当前功能一览
+## Getting started (development)
 
-- **配置**：新建/编辑/删除；Minecraft 版本 + 加载器（原版 / Fabric，加载器版本可自动或指定）；模组与资源包可只指定项目名（自动选匹配当前 MC+加载器的最新 release 版本，界面显示最终选中的具体版本号）或展开手动覆盖（固定任意版本 / 调整通道 / 选择 beta/alpha）；JVM 内存与额外参数、Java 路径覆盖、分辨率、存储策略、**自定义实例（游戏）目录**。锁文件 `profiles/<id>.json` 人类可读并记录资源引用、加载器版本、JVM 参数与手动覆盖项。
-- **正版账号（Microsoft 设备码登录）**：`离线账号` 与 `Microsoft 正版账号` 可切换；在微软官方页面输入设备码完成授权（密码/手机号不经过启动器），自动换取 Xbox Live → XSTS → Minecraft 令牌并保存玩家名/UUID/XUID/皮肤；多账号管理、令牌自动续期；启动日志中访问令牌自动脱敏。第三方启动器需自备 Azure 应用 Client ID（免费注册约 2 分钟，见 [docs/MSA_LOGIN.md](docs/MSA_LOGIN.md)）。
-- **目录设置**：可更改启动器数据目录（迁移全部数据或切换空目录，指针自动记忆）、资源库目录（迁移/恢复默认，旧目录不删除）以及每个配置的实例目录。
-- **外观主题**：深色 / 浅色 / 跟随系统 + 5 种强调色（翡翠绿、星蓝、紫罗兰、琥珀、玫红），立即生效并保存在 config.json。
-- **下载与镜像**：Mojang 版本清单/版本 JSON/依赖库/资源（SHA1）、Fabric Meta（含 Maven 校验侧车补全）、Modrinth（SHA1/SHA512，必需依赖递归解析）、CurseForge（必须配置 `x-api-key`）、Paper（Fill v3，SHA256）、Purpur（MD5）、Vanilla 服务端（SHA1）。官方源（默认）与 BMCLAPI 可切换，失败自动重试并回退另一源，进度以事件推送。
-- **资源库**：内容寻址（`library/objects/`）、`重建索引`（只修复展示计数与元数据，绝不删除对象）、引用计数仅用于显示“被 N 个 Profile 使用”。
-- **物化与实验性共享存储**：默认 `copy`；`config.json` 的 `experimentalSharedStorage`（默认 `false`）开启需两步确认并展示风险文案；开启后可选 `shared`（硬链接/符号链接，失败自动回退另一种）；关闭后启动前自动恢复真实副本。启动前校验文件存在性、大小、哈希（stat 缓存）与物化形态，缺失/损坏自动补下或从资源库重新物化，清理实例中多余的模组文件。
-- **启动**：合并加载器 profile、构建 classpath/JVM/游戏参数、规划 natives 子目录并解压旧版 natives、按游戏版本选择 Java（PATH/`JAVA_HOME`/常见目录/已下载运行时；缺失时可自动下载 Mojang 运行时）、同步输出日志并记录 `logs/lumen-launch-*.log`。
-- **服务端**：独立目录 `servers/<id>/`（与客户端 `instances/` 严格分离），生成 `server.properties` 与 `eula=false` 模板；写入 `eula=true` 必须由用户在界面勾选确认（CLI 需 `--yes`）。
+Requirements: Node.js ≥ 20, pnpm 12. (Windows is the primary tested platform; the core is written to be cross-platform.)
 
-## 数据与目录
+```bash
+pnpm install          # installs dependencies (see .npmrc for the Electron binary mirror)
+pnpm typecheck        # TypeScript type check
+pnpm test             # 110 unit/integration tests, no external network needed
+pnpm build            # builds CLI and desktop app
+pnpm start            # launches the Electron desktop app
+pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu
+```
 
-默认数据目录：Windows `%APPDATA%\LumenLauncher\data`（可用 `LUMEN_DATA_DIR` 或 CLI `--data-dir` 覆盖；macOS/Linux 见 `docs/AGENTS.md`）。
+For a personal Microsoft account, a device-code sign-in requires your own Azure app registration's Application (client) ID (set in Settings → Account, or via `lumen config set ms-client-id <ID>`) and Mojang's allowlist approval for that client ID for Minecraft Services sign-in. See [docs/MSA_LOGIN.md](docs/MSA_LOGIN.md) (Chinese) for detailed steps and error explanations.
+
+## Privacy and data handling
+
+- All account data and tokens are stored **locally** in the user's data directory (`accounts.json`, file permissions restricted where possible). Nothing is uploaded anywhere.
+- Access tokens are redacted (`***`) from launch logs, UI logs and `--dry-run` command output.
+- No telemetry, analytics, crash reporting or advertising SDKs are included.
+- Microsoft passwords, phone numbers and email addresses are never requested, transmitted to, or stored by the launcher; sign-in happens entirely on Microsoft's official web page.
+
+## Status and limitations
+
+Work in progress, built for personal learning. Forge/NeoForge loaders, server process management, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
+
+## Documentation
+
+- [docs/APP_REVIEW.md](docs/APP_REVIEW.md) — English overview for application-registration reviewers
+- [docs/MSA_LOGIN.md](docs/MSA_LOGIN.md) — Microsoft sign-in setup and troubleshooting (Chinese)
+- [docs/AGENTS.md](docs/AGENTS.md) — build commands, directory conventions, testing
+- [CHANGELOG.md](CHANGELOG.md) — feature history and known limitations
+- [docs/PITFALLS.md](docs/PITFALLS.md) — engineering pitfalls encountered
