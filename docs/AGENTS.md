@@ -1,0 +1,128 @@
+# AGENTS.md —— 构建、目录、测试与输出约定
+
+本文件写给后续接手项目的开发者 / AI 代理，说明如何构建、测试、运行以及代码与目录约定。
+
+## 环境要求
+
+- Node.js >= 20（本机开发使用 v24），pnpm 12（`pnpm --version`）。
+- Windows 10+（优先支持）；内核 `@lumen/core` 不依赖任何平台专有 API，只使用 `node:` 内置模块与 `fflate`，macOS / Linux 下同一套代码可运行（见“跨平台说明”）。
+- 桌面端为 Electron 45。Electron 二进制默认从 GitHub 下载，本仓库 `.npmrc` 已配置 `electron_mirror=https://npmmirror.com/mirrors/electron/`。若 `pnpm install` 后 `packages/desktop/node_modules/electron/dist` 不存在，可手动执行：
+  `cd packages/desktop/node_modules/electron && ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ node install.js`
+- pnpm 12 已忽略 `package.json` 的 `pnpm.onlyBuiltDependencies`，构建脚本白名单位于 `pnpm-workspace.yaml` 的 `allowBuilds`（当前为 `esbuild`、`electron`）。
+
+## 常用命令
+
+| 目的 | 命令 |
+| --- | --- |
+| 安装依赖 | `pnpm install` |
+| 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 9 个测试文件） |
+| 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
+| 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
+| 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
+| 启动桌面端 | `pnpm start`（前置 `pnpm build:desktop`） |
+| 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时数据目录）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录做视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
+| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令 |
+| 最小示例 | `pnpm example:minimal`（见下） |
+
+### 最小示例（指定 MC 版本 + 加载器创建 Profile，自动下载并启动到主菜单）
+
+```bash
+pnpm build
+pnpm example:minimal --mc 26.4.1 --mod sodium --data-dir .example-data
+# 等价的手动 CLI 步骤：
+node packages/cli/dist/cli.mjs --data-dir .example-data profile create --name "Fabric 26.4.1" --mc 26.4.1 --loader fabric --id fabric-26-4-1
+node packages/cli/dist/cli.mjs --data-dir .example-data profile add-mod fabric-26-4-1 sodium
+node packages/cli/dist/cli.mjs --data-dir .example-data profile install fabric-26-4-1
+node packages/cli/dist/cli.mjs --data-dir .example-data profile launch fabric-26-4-1
+```
+
+本机已实际验证：MC 26.4.1 + Fabric 0.20.1 + Sodium 0.9.4（release）下载 5490 个文件（约 600 MB）并启动到主菜单（详见 `docs/HANDOFF.md`）。首次需要 Java 25：本机 PATH 中的 Java 25（HMCL 下载的 Mojang `java-runtime-epsilon`）被自动选中；其他机器上若找不到兼容 Java 且 `java.autoDownloadRuntime=true`，会按 Mojang 运行时清单自动下载对应组件。
+
+## 目录结构
+
+```
+packages/
+  core/                     @lumen/core —— 纯 Node/TS 内核（无 Electron 依赖，可跨平台）
+    src/
+      errors.ts             LauncherError（message + suggestion）与 UserFacingError
+      platform.ts           OS/架构探测、安全路径拼接
+      config/config.ts      LauncherConfig 默认值、读写、defaultDataDir()
+      net/mirror.ts         下载源（official / bmclapi）与 URL 改写、候选顺序
+      net/http.ts           HttpClient：GET、重试、镜像回退、超时
+      net/downloader.ts     Downloader：流式下载、SHA1/256/512/MD5 校验、原子落盘、并发进度
+      library/resourceLibrary.ts  内容寻址资源库（objects/<前两位>/<哈希>、index.json、usage.json、rebuildIndex）
+      library/usage.ts      引用计数扫描（仅展示）
+      library/materialize.ts      物化策略：CopyStrategy / SharedStrategy（硬链接/符号链接，实验性开关门控）
+      library/installer.ts  期望文件清单、分阶段下载入库、物化、轻量校验（stat 缓存+按需哈希）、修复
+      mojang/*              版本清单、版本 JSON、rules、libraries 解析、资源索引、Java 运行时、MojangService
+      loaders/fabric.ts     Fabric Meta：加载器列表、profile JSON、Maven 校验侧车补全、兼容性校验
+      modrinth/*            Modrinth API 与版本选择（channel：release/beta/alpha）
+      curseforge/client.ts  CurseForge API（必须 x-api-key）
+      profile/schema.ts     Profile / Lockfile 结构与校验
+      profile/profileStore.ts     profiles/<id>.json 读写（原子写、人类可读）
+      profile/resolver.ts   解析器：版本/加载器/库/模组及必需依赖 → 锁文件
+      launch/arguments.ts   参数规则展开与占位符替换
+      launch/natives.ts     natives 目录规划与旧版 zip 解压（防路径穿越）
+      launch/javaSelect.ts  Java 探测、选择与自动下载
+      launch/launcher.ts    GameLauncher：解析→校验→补全→选择 Java→构建命令→spawn
+      server/*              服务端分发源（Paper Fill v3 / Purpur / Vanilla）与 ServerManager（EULA 显式确认）
+      context.ts            LauncherContext：聚合全部服务并提供高层操作
+    test/                   vitest 单测与本地 HTTP 路由的端到端集成测试（全部离线可跑）
+  cli/                      @lumen/cli —— 命令行入口（esbuild 打包为单文件 dist/cli.mjs）
+  desktop/                  @lumen/desktop —— Electron 桌面端（Windows 优先）
+    src/main/main.ts        主进程：窗口、IPC（lumen:invoke）、事件推送（lumen:event）
+    src/preload/preload.ts  contextBridge 暴露 window.lumen（invoke + onEvent）
+    src/shared/api.ts       IPC 方法与事件类型
+    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页）
+    scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
+    e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
+docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md
+scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
+```
+
+## 测试方式与输出格式
+
+- 运行 `pnpm test` 执行 `packages/core/test/**/*.test.ts`（vitest，~3 秒）。测试不访问外网：
+  - `downloader.test.ts`：本地 `node:http` 服务模拟正常/损坏/404/500/长度不符响应，验证哈希校验、重试、镜像回退、跳过与失败建议。
+  - `rules-libraries.test.ts`：Mojang rules（os/arch/version/features）、旧版/现代 natives 解析、Fabric 风格库、profile 合并、镜像 URL 映射。
+  - `versions.test.ts`：release 优先的版本匹配、通道（release/beta/alpha）、资源包不按加载器过滤、依赖选择。
+  - `profile.test.ts`：锁文件校验与可读 JSON 往返、损坏文件容错、`lockMatchesProfile` 过期判断。
+  - `materialize.test.ts`：复制/硬链接/符号链接（含回退）与复制↔共享切换、实验性开关门控。
+  - `launch.test.ts`：参数替换、离线 UUID、Java 版本解析、26.4.1/Fabric 风格启动命令、natives 解压与路径穿越防护。
+  - `server.test.ts` / `curseforge.test.ts`：EULA 模板与显式确认、服务端创建与哈希校验、CurseForge API Key 要求与解析。
+  - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth 生态（自定义 FetchLike 按 pathname 路由），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压。
+- 预期输出：`Test Files 9 passed (9)`，`Tests 83 passed (83)`。
+- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、两步确认开启实验性共享存储再关闭并校验 config.json、服务端新建弹窗加载真实版本/构建列表、资源库重建索引。
+- 类型检查：`pnpm typecheck` 无输出（退出码 0）。
+
+## 关键约定
+
+- **所有下载必须校验哈希**（Mojang 元数据/库/资源为 SHA1，Modrinth 优先 SHA1+SHA512，Paper 为 SHA256，Purpur 仅发布 MD5；无哈希的一律拒绝并报 `MISSING_HASH`）。下载先写带随机后缀的临时文件，校验通过后原子重命名；失败按次数重试并回退到另一个下载源（官方 ↔ BMCLAPI）。
+- **错误信息必须人类可读**：`LauncherError(message, { code, suggestion })`；UI 以 toast 显示 message + “建议：suggestion”；CLI 输出 `错误：…` / `建议：…`。
+- **实验性共享存储默认关闭**（`config.json` 的 `experimentalSharedStorage=false`）。关闭时即使配置选择 `shared` 也强制走 `copy`；开启在 UI 中需两步确认并列出风险文案；关闭后实例在下一次校验/启动前自动恢复为真实副本（通过比较源/目标 inode 识别硬链接，绝不把链接误当副本）。
+- **引用计数仅用于展示**：`recomputeUsage` 在每次 Profile 变更/安装/启动前重扫；`library/objects` 从不因引用计数或“重建索引”被删除；`rebuildIndex` 只更新 `index.json`/`usage.json` 并把哈希不符的对象标记为 `verified:false`。
+- **EULA 永不静默接受**：`ServerManager.create` 只写 `eula=false` 模板与 `server.properties` 模板；`acceptEula` 必须收到 `{confirmed:true}` 且 UI 中需勾选复选框；CLI 需 `--yes`。
+- **锁文件即 Profile**：`profiles/<id>.json` 固定字段顺序、pretty JSON，包含 `mods/resourcepacks` 的用户声明（含 `mode: auto|pinned`、`channel`、`pinnedVersionId`）与 `locked` 解析结果（生效版本、全部 classpath 库及哈希、资源索引、模组实际版本/哈希/URL）。修改声明字段后若解析失败，配置仍会保存但 `locked` 被移除，UI 会展示错误并允许展开手动覆盖。
+- **临时文件命名**：所有原子写使用 `*.tmp-<pid>-<random>`，避免并发写冲突。主进程中 `LauncherContext` 通过缓存的 Promise 单例初始化。
+- **前端不直接依赖 core 源码**：renderer 仅通过 `window.lumen.invoke/onEvent`（preload script + IPC）调用主进程；只从 `@lumen/core` 导入类型（`import type`，Vite 编译后擦除）。
+
+## 数据目录布局（默认 `%APPDATA%\LumenLauncher\data`，可由 `LUMEN_DATA_DIR` 覆盖）
+
+```
+config.json                 用户配置（下载源、实验性开关、CurseForge Key、Java、账号、并发数）
+profiles/<id>.json          Profile 锁文件（人类可读 JSON）
+library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）
+library/index.json          对象元数据（kind/name/source/size/verified…）
+library/usage.json          引用计数（hash → {count, profiles[]}，仅展示）
+meta/                       版本清单、版本 JSON、资源索引、加载器 profile 缓存、JRE 清单与运行时（meta/jre/）
+instances/<profileId>/      客户端实例（复制或共享的 libraries/ assets/ versions/ mods/ resourcepacks/ log4j2.xml natives/ logs/ .lumen/）
+servers/<serverId>/         服务端实例（server jar、server.properties、eula.txt、server.json），与客户端实例严格分离
+```
+
+## 跨平台说明
+
+- 内核所有路径拼接用 `node:path` / 正斜杠相对路径 + 拆分拼接；路径分隔符（classpath 用 `platform.pathSeparator`）、可执行文件名（`java` / `java.exe`）、Mojang 运行时平台键（`windows-x64` / `mac-os-arm64` / `linux` 等）、常见 Java 安装目录（Windows Program Files、macOS `/Library/Java/JavaVirtualMachines`、Linux `/usr/lib/jvm`）均已按平台分支。
+- 规则匹配的 `os.name` 使用 Mojang 约定：`win32→windows`、`darwin→osx`、其余→`linux`；默认数据目录按平台区分（Windows `%APPDATA%\LumenLauncher\data`、macOS `~/Library/Application Support/LumenLauncher/data`、Linux `$XDG_DATA_HOME/lumen-launcher`）。
+- 共享存储：硬链接要求同分区，跨分区/无权限时自动回退符号链接；Windows 符号链接需要开发者模式或管理员权限，否则回退硬链接；两者都失败时给出可读错误并建议改用复制。
+- macOS 上现代版本 JSON 对 `natives-macos` 与 `natives-macos-arm64` 都只写 `os.name=osx` 规则；按本实现（与 HMCL 一致）这些分类器 jar 全部进入 classpath，由 LWJGL 等运行时按自身架构挑选（尚未在 macOS 实机验证，见 HANDOFF 已知限制）。
