@@ -104,3 +104,9 @@
 ## 17. 数据目录迁移与链接：复制目录时的取舍
 
 - **备忘**：迁移数据目录/资源库使用 `copyDirectory`：普通文件与硬链接按内容复制为独立副本；符号链接优先按原目标重建（若目标已随迁移失效，实例校验会发现“物化方式不符/缺失”，在下次启动前按当前策略重新物化，因此不会破坏可用性）；Windows 无权限创建符号链接时回退为复制目标内容。迁移后旧目录保留（不删除数据），`launcher-location.json` 指针写在 Electron `userData` 下，`LUMEN_DATA_DIR` 环境变量优先级最高（测试用 `LUMEN_USER_DATA_DIR` 覆盖 userData 以使数据目录切换可自动化）。
+
+## 18. 自建 Azure 应用完成全部认证后仍被 `login_with_xbox` 以 403 拒绝：Client ID 白名单
+
+- **现象**：用户用自己新注册的 Azure 公共客户端走设备码流程：设备码授权成功（Microsoft 页面提示“已登录到 XXX”）、Xbox Live `user/authenticate` 成功、XSTS `authorize` 成功，但 `POST https://api.minecraftservices.com/authentication/login_with_xbox` 返回 **HTTP 403**：`{"path":"/authentication/login_with_xbox","errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo for more information"}`。同一账号在 HMCL 中可以正常登录。
+- **调查**：打开实时诊断日志逐步确认失败位置在最后一步；对照 HMCL 源码，scope（`XboxLive.signin offline_access`）、`RpsTicket: d=<token>`、XSTS RelyingParty 与 identityToken 格式一致；本机 Node fetch 直连各端点可达。查 `aka.ms/AppRegInfo` 与 Microsoft Q&A（2026-05 韩语帖、2026-07 英语帖、2026-08 含官方志愿者回复的帖子）：**Minecraft Services 对可调用其认证接口的 Entra Client ID 实行 allowlist，新注册应用默认不在名单中**，与 Entra 内的账户类型/公共客户端流/重定向 URI/API 权限无关。需要按 Minecraft 帮助文章（<https://help.minecraft.net/hc/en-us/articles/16254801392141>）提交应用审批表单（Microsoft Q&A 的 2026-08 获批案例给出了 `forms.cloud.microsoft` 表单链接，获批者收到 Mojang Enforcement 的邮件确认加入 allow list）；也有开发者被指引到 Xbox Developer / ID@Xbox 且审批不保证通过。HMCL/Prism 能用是因为它们早已获批的 Client ID。
+- **避坑**：不要把“403 Invalid app registration”笼统归因于“账号没买游戏”或网络问题——应在 `loginWithXbox` 里单独识别（`status===403 && /invalid app registration/i`）并抛出专门错误 `MC_APP_NOT_ALLOWLISTED`，给出 `aka.ms/AppRegInfo` 与审批流程建议；文档明确说明申请路径、审批不保证、期间可用离线账号，并提醒不要复用其它启动器的 Client ID。同时桌面端需要把登录各阶段写入 `<数据目录>/logs/launcher.log`（此前是 silentLogger，导致用户侧失败无迹可查——这是本轮排障花费时间的主要原因）。

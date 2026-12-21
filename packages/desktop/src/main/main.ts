@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -9,8 +10,8 @@ import {
   defaultDataDir,
   detectPlatform,
   isSubPath,
-  silentLogger,
   toUserFacingError,
+  type Logger,
   type ConfigPatch,
   type CreateProfileInput,
   type DeviceCodeInfo,
@@ -79,12 +80,37 @@ async function resolveCurrentDataDir(): Promise<string> {
   return currentDataDir;
 }
 
+/** 桌面端日志：追加写入 <数据目录>/logs/launcher.log（便于排查登录、下载与启动问题；不记录令牌） */
+function createDesktopLogger(dataDir: string): Logger {
+  const logFile = path.join(dataDir, 'logs', 'launcher.log');
+  const write = (level: string, message: string, args: unknown[]) => {
+    const extra = args.length > 0 ? ` ${args.map((a) => (a instanceof Error ? a.stack ?? a.message : typeof a === 'string' ? a : JSON.stringify(a))).join(' ')}` : '';
+    const line = `${new Date().toISOString()} [${level}] ${message}${extra}`;
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.appendFileSync(logFile, `${line}\n`, 'utf8');
+      if (fs.statSync(logFile).size > 2 * 1024 * 1024) {
+        // 简单轮转：超过 2MB 时保留最近 512KB
+        const content = fs.readFileSync(logFile, 'utf8');
+        fs.writeFileSync(logFile, content.slice(-512 * 1024), 'utf8');
+      }
+    } catch {
+      /* 日志失败不影响主流程 */
+    }
+  };
+  return {
+    info: (message, ...args) => write('INFO', message, args),
+    warn: (message, ...args) => write('WARN', message, args),
+    error: (message, ...args) => write('ERROR', message, args),
+  };
+}
+
 async function openContextFor(dataDir: string): Promise<LauncherContext> {
   return LauncherContext.open({
     dataDir,
     platform: detectPlatform(),
     launcherVersion: APP_VERSION,
-    logger: silentLogger,
+    logger: createDesktopLogger(dataDir),
   });
 }
 

@@ -1,4 +1,5 @@
 import { LauncherError } from '../errors';
+import { silentLogger, type Logger } from '../logger';
 import type { HttpClient } from '../net/http';
 
 export const XBOX_USER_AUTH_URL = 'https://user.auth.xboxlive.com/user/authenticate';
@@ -116,7 +117,14 @@ interface McProfileResponse {
  * Xbox Live → XSTS → Minecraft Services 令牌链。
  */
 export class MinecraftAuthChain {
-  constructor(private readonly http: HttpClient) {}
+  private readonly logger: Logger;
+
+  constructor(
+    private readonly http: HttpClient,
+    logger?: Logger,
+  ) {
+    this.logger = logger ?? silentLogger;
+  }
 
   async authenticateXbox(msAccessToken: string, options?: { signal?: AbortSignal }): Promise<{ xblToken: string; uhs: string; xuid?: string }> {
     const response = await this.http.requestRaw<XboxAuthResponse>(
@@ -134,11 +142,13 @@ export class MinecraftAuthChain {
     );
     const claim = response.data?.DisplayClaims?.xui?.[0];
     if (!response.ok || !response.data?.Token || !claim?.uhs) {
+      this.logger.warn(`[auth] XBL user/authenticate 失败：HTTP ${response.status} body=${response.text.slice(0, 300)}`);
       throw new LauncherError(`Xbox Live 身份验证失败（HTTP ${response.status}）`, {
         code: 'XBL_AUTH_FAILED',
         suggestion: '请稍后重试；若持续失败，请尝试在账号页面重新登录 Microsoft 账号。',
       });
     }
+    this.logger.info(`[auth] Xbox Live 身份验证成功（uhs=${claim.uhs}${claim.xid ? `，xid=${claim.xid}` : ''}）`);
     const result: { xblToken: string; uhs: string; xuid?: string } = { xblToken: response.data.Token, uhs: claim.uhs };
     if (claim.xid) result.xuid = claim.xid;
     return result;
@@ -160,6 +170,7 @@ export class MinecraftAuthChain {
     );
     const claim = response.data?.DisplayClaims?.xui?.[0];
     if (!response.ok || !response.data?.Token || !claim?.uhs) {
+      this.logger.warn(`[auth] XSTS authorize 失败：HTTP ${response.status} body=${response.text.slice(0, 300)}`);
       const xerr = Number(response.data?.XErr);
       if (Number.isFinite(xerr) && xerr > 0) {
         const described = describeXstsError(xerr);
@@ -174,6 +185,7 @@ export class MinecraftAuthChain {
         suggestion: '请稍后重试；若持续失败，请尝试在账号页面重新登录 Microsoft 账号。',
       });
     }
+    this.logger.info(`[auth] XSTS 授权成功（uhs=${claim.uhs}）`);
     const result: { xstsToken: string; uhs: string; xuid?: string } = { xstsToken: response.data.Token, uhs: claim.uhs };
     if (claim.xid) result.xuid = claim.xid;
     return result;
@@ -187,12 +199,23 @@ export class MinecraftAuthChain {
       { headers: { Accept: 'application/json' }, signal: options?.signal },
     );
     if (!response.ok || !response.data?.access_token) {
+      this.logger.warn(`[auth] login_with_xbox 失败：HTTP ${response.status} body=${response.text.slice(0, 300)}`);
       const detail = response.data?.errorMessage ?? response.data?.error ?? '';
+      // Mojang 对可调用 Minecraft 登录接口的 Entra 应用 Client ID 实行白名单：新注册的应用默认会收到 403 Invalid app registration
+      if (response.status === 403 && /invalid app registration/i.test(detail || response.text)) {
+        throw new LauncherError('Minecraft 服务拒绝了当前 Microsoft 应用 Client ID（HTTP 403：Invalid app registration）', {
+          code: 'MC_APP_NOT_ALLOWLISTED',
+          suggestion:
+            '微软登录与 Xbox/XSTS 授权都已成功，但调用 Minecraft 登录接口的 Client ID 需要被 Mojang 加入白名单，新注册的 Azure 应用默认不在名单内（与 Entra 配置无关）。请打开 https://aka.ms/AppRegInfo 按说明提交应用审批表单（步骤见 docs/MSA_LOGIN.md 的“HTTP 403 Invalid app registration”一节），获批后用同一个 Client ID 重试；审批不保证通过且需要等待，期间可继续使用离线账号。',
+          details: { status: 403 },
+        });
+      }
       throw new LauncherError(`换取 Minecraft 访问令牌失败（HTTP ${response.status}${detail ? `：${detail}` : ''}）`, {
         code: 'MC_LOGIN_FAILED',
-        suggestion: '请稍后重试；如果问题持续出现，请确认该 Microsoft 账户拥有 Minecraft Java 版。',
+        suggestion: '请稍后重试；如果问题持续出现，请确认该 Microsoft 账户拥有 Minecraft Java 版，并查看 docs/MSA_LOGIN.md 的常见错误表。',
       });
     }
+    this.logger.info(`[auth] Minecraft 访问令牌获取成功（expires_in=${response.data.expires_in ?? '?'}s）`);
     return {
       accessToken: response.data.access_token,
       expiresInSeconds: typeof response.data.expires_in === 'number' ? response.data.expires_in : 86400,
@@ -206,13 +229,19 @@ export class MinecraftAuthChain {
       signal: options?.signal,
     });
     if (response.status === 401) {
+      this.logger.warn('[auth] entitlements/mcstore 返回 401（Minecraft 访问令牌无效）');
       throw new LauncherError('Minecraft 访问令牌无效（HTTP 401）', {
         code: 'MC_TOKEN_INVALID',
         suggestion: '请在账号页面刷新或重新登录 Microsoft 账号。',
       });
     }
-    if (!response.ok) return [];
-    return (response.data?.items ?? []).map((item) => item.name ?? '').filter(Boolean);
+    if (!response.ok) {
+      this.logger.warn(`[auth] entitlements/mcstore 返回 HTTP ${response.status}：${response.text.slice(0, 200)}`);
+      return [];
+    }
+    const names = (response.data?.items ?? []).map((item) => item.name ?? '').filter(Boolean);
+    this.logger.info(`[auth] entitlements/mcstore 成功：${names.join(', ') || '（无条目）'}`);
+    return names;
   }
 
   /** 获取游戏档案；404 表示账户没有购买游戏或尚未创建档案 */
@@ -221,14 +250,19 @@ export class MinecraftAuthChain {
       headers: { Authorization: `Bearer ${mcAccessToken}`, Accept: 'application/json' },
       signal: options?.signal,
     });
-    if (response.status === 404) return null;
+    if (response.status === 404) {
+      this.logger.warn('[auth] minecraft/profile 返回 404（账户未创建档案或未拥有游戏）');
+      return null;
+    }
     if (response.status === 401) {
+      this.logger.warn('[auth] minecraft/profile 返回 401（Minecraft 访问令牌无效）');
       throw new LauncherError('Minecraft 访问令牌无效（HTTP 401）', {
         code: 'MC_TOKEN_INVALID',
         suggestion: '请在账号页面刷新或重新登录 Microsoft 账号。',
       });
     }
     if (!response.ok || !response.data?.id || !response.data.name) {
+      this.logger.warn(`[auth] minecraft/profile 失败：HTTP ${response.status} body=${response.text.slice(0, 200)}`);
       throw new LauncherError(`获取 Minecraft 游戏档案失败（HTTP ${response.status}）`, {
         code: 'MC_PROFILE_FAILED',
         suggestion: '请稍后重试。',
@@ -245,6 +279,7 @@ export class MinecraftAuthChain {
       skins,
     };
     if (activeSkin?.url) profile.skinUrl = activeSkin.url;
+    this.logger.info(`[auth] 获取 Minecraft 档案成功：${profile.name}（${profile.uuid}）`);
     return profile;
   }
 

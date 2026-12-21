@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## [0.3.1] - 2026-12-22
+
+### 修复与改进
+
+- **正版登录诊断增强**
+  - `login_with_xbox` 返回 HTTP 403 `Invalid app registration` 时不再给出误导性的“请确认该账户拥有 Minecraft Java 版”，而是抛出专门的 `MC_APP_NOT_ALLOWLISTED` 错误：说明微软登录与 Xbox/XSTS 已成功、该 Client ID 不在 Mojang 的 Minecraft Services 白名单内（新 Azure 应用默认如此，与 Entra 配置无关），并引导通过 `https://aka.ms/AppRegInfo` 提交应用审批、获批后用同一 Client ID 重试，期间可用离线账号。
+  - 桌面端新增文件日志 `<数据目录>/logs/launcher.log`（简单轮转，≤2MB）；登录流程逐阶段记录（设备码获取/轮询次数、XBL、XSTS、login_with_xbox、entitlements、profile 的 HTTP 状态与错误体，**不记录任何令牌**）。`MicrosoftOAuthClient` / `MinecraftAuthChain` 支持注入 `Logger`。
+  - `docs/MSA_LOGIN.md` 新增“HTTP 403 Invalid app registration（Client ID 白名单）”专节与常见错误表条目；`docs/PITFALLS.md` 新增第 18 条记录真实排障过程。
+- **验证**：真实复现并定位——设备码 → Xbox Live → XSTS 均成功，`POST /authentication/login_with_xbox` 返回 403 `Invalid app registration`；HMCL 可登录是因其使用的 Client ID 已获 Mojang 白名单批准。测试 110 个全部通过（`auth.test.ts` 新增 403 白名单错误映射用例）。
+
+### 已知限制（不变）
+
+- 使用自建 Client ID 完成真实正版登录的前提是该 Client ID 通过 Mojang 的 Minecraft Services 白名单审批（见 `docs/MSA_LOGIN.md`）。
+
 ## [0.3.0] - 2026-12-21
 
 ### 新增能力

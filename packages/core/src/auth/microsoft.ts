@@ -1,4 +1,5 @@
 import { LauncherError } from '../errors';
+import { silentLogger, type Logger } from '../logger';
 import type { HttpClient, RawHttpResponse } from '../net/http';
 
 export const MSA_AUTHORITY = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
@@ -102,7 +103,14 @@ function toTokenSet(data: TokenResponse): MsTokenSet {
  * 用户在浏览器中输入设备码并登录，启动器永远看不到密码。
  */
 export class MicrosoftOAuthClient {
-  constructor(private readonly http: HttpClient) {}
+  private readonly logger: Logger;
+
+  constructor(
+    private readonly http: HttpClient,
+    logger?: Logger,
+  ) {
+    this.logger = logger ?? silentLogger;
+  }
 
   async requestDeviceCode(clientId: string, options?: { signal?: AbortSignal }): Promise<DeviceCodeInfo> {
     if (!clientId) {
@@ -118,6 +126,7 @@ export class MicrosoftOAuthClient {
       { signal: options?.signal },
     );
     if (!response.ok || !response.data?.device_code || !response.data.user_code) {
+      this.logger.warn(`[auth] devicecode 失败：HTTP ${response.status} ${response.text.slice(0, 300)}`);
       const message = describeOAuthError('获取 Microsoft 设备码失败', response);
       throw new LauncherError(message, {
         code: oauthErrorCode(response),
@@ -127,6 +136,7 @@ export class MicrosoftOAuthClient {
             : '请检查网络连接后重试。',
       });
     }
+    this.logger.info(`[auth] 已获取设备码：verification_uri=${response.data.verification_uri ?? ''}，interval=${response.data.interval ?? '?'}s，expires_in=${response.data.expires_in ?? '?'}s`);
     const info: DeviceCodeInfo = {
       deviceCode: response.data.device_code,
       userCode: response.data.user_code,
@@ -168,6 +178,7 @@ export class MicrosoftOAuthClient {
     const error = response.data?.error;
     if (error === 'authorization_pending') throw new DeviceAuthPendingError();
     if (error === 'slow_down') throw new DeviceAuthSlowDownError();
+    this.logger.warn(`[auth] token 轮询失败：HTTP ${response.status} error=${error ?? '?'} ${(response.data?.error_description ?? '').slice(0, 300)}`);
     if (error === 'expired_token' || error === 'bad_verification_code') {
       throw new LauncherError('设备码已过期或无效', {
         code: 'MSA_CODE_EXPIRED',
@@ -207,6 +218,7 @@ export class MicrosoftOAuthClient {
       if (!tokens.refreshToken) tokens.refreshToken = refreshToken;
       return tokens;
     }
+    this.logger.warn(`[auth] refresh 失败：HTTP ${response.status} error=${response.data?.error ?? '?'} ${(response.data?.error_description ?? '').slice(0, 300)}`);
     const error = response.data?.error;
     const description = response.data?.error_description ?? '';
     if (error === 'invalid_grant' || /AADSTS70000|AADSTS70008|AADSTS50173|AADSTS7000215|has expired|revoked/i.test(description)) {

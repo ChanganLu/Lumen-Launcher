@@ -16,7 +16,7 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 11 个测试文件 / 109 个测试） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 11 个测试文件 / 110 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
@@ -97,10 +97,10 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `materialize.test.ts`：复制/硬链接/符号链接（含回退）与复制↔共享切换、实验性开关门控。
   - `launch.test.ts`：参数替换、离线 UUID、Java 版本解析、26.4.1/Fabric 风格启动命令、natives 解压与路径穿越防护。
   - `server.test.ts` / `curseforge.test.ts`：EULA 模板与显式确认、服务端创建与哈希校验、CurseForge API Key 要求与解析。
-  - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
+  - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、403 `Invalid app registration` 白名单错误映射、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
   - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
-- 预期输出：`Test Files 11 passed (11)`，`Tests 109 passed (109)`。
+- 预期输出：`Test Files 11 passed (11)`，`Tests 110 passed (110)`。
 - 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、两步确认开启实验性共享存储再关闭并校验 config.json、服务端新建弹窗加载真实版本/构建列表、资源库重建索引。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
@@ -110,7 +110,7 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - **错误信息必须人类可读**：`LauncherError(message, { code, suggestion })`；UI 以 toast 显示 message + “建议：suggestion”；CLI 输出 `错误：…` / `建议：…`。
 - **实验性共享存储默认关闭**（`config.json` 的 `experimentalSharedStorage=false`）。关闭时即使配置选择 `shared` 也强制走 `copy`；开启在 UI 中需两步确认并列出风险文案；关闭后实例在下一次校验/启动前自动恢复为真实副本（通过比较源/目标 inode 识别硬链接，绝不把链接误当副本）。
 - **引用计数仅用于展示**：`recomputeUsage` 在每次 Profile 变更/安装/启动前重扫；`library/objects` 从不因引用计数或“重建索引”被删除；`rebuildIndex` 只更新 `index.json`/`usage.json` 并把哈希不符的对象标记为 `verified:false`。
-- **正版账号（Microsoft 设备码）**：`config.account.type`（`offline` 默认 / `microsoft`）；第三方启动器必须自备 Azure 公共客户端应用的 `auth.msClientId`（或环境变量 `LUMEN_MS_CLIENT_ID`），不内置 Client ID；设备码流程只在微软官方页面输入账号密码，启动器不接触/不保存手机号或邮箱；`accounts.json` 只保存公开身份与 `plain:` 前缀密文令牌（文件权限尽量 0600）；启动日志与 `--dry-run` 打印的命令行必须经 `redactCommand` 把 `--accessToken` 等脱敏为 `***`；正版启动参数 `userType=msa`、真实 `--accessToken/--uuid/--xuid/--username`，令牌临近过期（30 分钟）自动刷新，凭据被撤销时返回 `MSA_RELOGIN_REQUIRED`。详细步骤与错误表见 `docs/MSA_LOGIN.md`。
+- **正版账号（Microsoft 设备码）**：`config.account.type`（`offline` 默认 / `microsoft`）；第三方启动器必须自备 Azure 公共客户端应用的 `auth.msClientId`（或环境变量 `LUMEN_MS_CLIENT_ID`），不内置 Client ID；设备码流程只在微软官方页面输入账号密码，启动器不接触/不保存手机号或邮箱；`accounts.json` 只保存公开身份与 `plain:` 前缀密文令牌（文件权限尽量 0600）；自建 Client ID 需通过 Mojang 的 Minecraft Services 白名单审批（`login_with_xbox` 403 `Invalid app registration` → `MC_APP_NOT_ALLOWLISTED`，见 `docs/MSA_LOGIN.md`）；桌面端将登录/启动日志追加到 `<数据目录>/logs/launcher.log`（不含令牌）；启动日志与 `--dry-run` 打印的命令行必须经 `redactCommand` 把 `--accessToken` 等脱敏为 `***`；正版启动参数 `userType=msa`、真实 `--accessToken/--uuid/--xuid/--username`，令牌临近过期（30 分钟）自动刷新，凭据被撤销时返回 `MSA_RELOGIN_REQUIRED`。详细步骤与错误表见 `docs/MSA_LOGIN.md`。
 - **可修改目录**：数据目录（桌面端改：迁移/切换 + `<userData>/launcher-location.json` 指针 + 界面重载；环境变量 `LUMEN_DATA_DIR` 优先级最高，测试可用 `LUMEN_USER_DATA_DIR` 隔离 userData）；资源库目录 `config.libraryDir`（`switchLibraryDir({newDir, migrate})`，旧目录不删除；`library-dir` CLI 配置不自动迁移）；每个 Profile 的实例目录 `Profile.instanceDir`（非结构性修改，不使锁文件失效；新目录在下次启动校验时从资源库重新物化）。迁移用 `copyDirectory`（符号链接按原目标重建，硬链接复制为独立副本）。
 - **外观主题**：`config.appearance = { theme: dark|light|system, accent: emerald|blue|violet|amber|rose }`；App.tsx 根据配置设置 `<html data-theme data-accent>`，“跟随系统”监听 `prefers-color-scheme`；全部颜色走 `styles.css` 顶部 CSS 变量（`color-mix()` 派生强调色透明度）；语义色（`--green-* / --blue-* / --amber-* / --red-* / --purple-*`）不随强调色变化；修改 `:root` 定义时注意不要把字面量误替换成 `var(--accent)`（见 PITFALLS #15）。
 - **EULA 永不静默接受**：`ServerManager.create` 只写 `eula=false` 模板与 `server.properties` 模板；`acceptEula` 必须收到 `{confirmed:true}` 且 UI 中需勾选复选框；CLI 需 `--yes`。

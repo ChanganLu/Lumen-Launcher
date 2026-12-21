@@ -76,8 +76,8 @@ export class AuthService {
     this.config = options.config;
     this.logger = options.logger ?? silentLogger;
     this.store = new AccountStore(options.dataDir);
-    this.oauth = new MicrosoftOAuthClient(this.http);
-    this.chain = new MinecraftAuthChain(this.http);
+    this.oauth = new MicrosoftOAuthClient(this.http, this.logger);
+    this.chain = new MinecraftAuthChain(this.http, this.logger);
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
     this.now = options.now ?? (() => Date.now());
   }
@@ -121,6 +121,8 @@ export class AuthService {
     const clientId = this.requireClientId();
     const signal = options.signal;
     options.onStatus?.('正在等待在浏览器中完成 Microsoft 登录…');
+    this.logger.info(`[auth] 开始轮询设备码登录结果（interval=${info.intervalSeconds}s，有效期=${info.expiresInSeconds}s）`);
+    let pendingCount = 0;
     let intervalSeconds = Math.max(1, info.intervalSeconds || 5);
     const deadline = this.now() + (info.expiresInSeconds || 900) * 1000;
     let tokens: MsTokenSet | null = null;
@@ -148,11 +150,16 @@ export class AuthService {
         break;
       } catch (error) {
         if (error instanceof DeviceAuthPendingError) {
+          pendingCount++;
+          if (pendingCount === 1 || pendingCount % 12 === 0) {
+            this.logger.info(`[auth] 等待用户在浏览器完成授权…（已轮询 ${pendingCount} 次）`);
+          }
           await wait(intervalSeconds * 1000);
           continue;
         }
         if (error instanceof DeviceAuthSlowDownError) {
           intervalSeconds += 5;
+          this.logger.info(`[auth] 服务端要求降低轮询频率，间隔调整为 ${intervalSeconds}s`);
           await wait(intervalSeconds * 1000);
           continue;
         }
@@ -161,12 +168,17 @@ export class AuthService {
       }
     }
 
+    this.logger.info(`[auth] 已取得 Microsoft 令牌（scope=${tokens.scope ?? '未知'}），开始换取 Xbox Live / Minecraft 令牌`);
     options.onStatus?.('正在完成 Xbox Live → XSTS → Minecraft 身份验证…');
     let session: MinecraftSession;
     try {
       session = await this.chain.exchangeCode(tokens.accessToken, { signal });
     } catch (error) {
-      if (error instanceof LauncherError) throw error;
+      if (error instanceof LauncherError) {
+        this.logger.warn(`[auth] 令牌链失败（${error.code}）：${error.message}${error.suggestion ? `；建议：${error.suggestion}` : ''}`);
+        throw error;
+      }
+      this.logger.warn(`[auth] 令牌链异常：${errorMessage(error)}`);
       throw new LauncherError(`完成 Minecraft 身份验证失败：${errorMessage(error)}`, {
         code: 'MC_AUTH_FAILED',
         suggestion: '请稍后重试。',

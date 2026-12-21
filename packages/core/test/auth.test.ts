@@ -25,6 +25,7 @@ interface MockState {
   tokenPolls: number;
   tokenMode: 'pending-then-ok' | 'slow-then-ok' | 'ok';
   xstsMode: 'ok' | 'child';
+  mcLoginMode: 'ok' | 'invalid_app';
   profileMissing: boolean;
   refreshMode: 'ok' | 'invalid_grant';
   counts: { devicecode: number; token: number; refresh: number; xbox: number; xsts: number; mcLogin: number; profile: number };
@@ -49,6 +50,7 @@ function resetState(): void {
     tokenPolls: 0,
     tokenMode: 'pending-then-ok',
     xstsMode: 'ok',
+    mcLoginMode: 'ok',
     profileMissing: false,
     refreshMode: 'ok',
     counts: { devicecode: 0, token: 0, refresh: 0, xbox: 0, xsts: 0, mcLogin: 0, profile: 0 },
@@ -164,6 +166,9 @@ beforeAll(async () => {
       if (p === '/authentication/login_with_xbox' && req.method === 'POST') {
         state.counts.mcLogin++;
         state.lastMcLoginBody = bodyJson();
+        if (state.mcLoginMode === 'invalid_app') {
+          return json(res, 403, { path: '/authentication/login_with_xbox', errorMessage: 'Invalid app registration, see https://aka.ms/AppRegInfo for more information' });
+        }
         mcTokenCounter++;
         return json(res, 200, { access_token: `mc-access-${mcTokenCounter}`, expires_in: 86400, token_type: 'Bearer', username: neutralProfile.id });
       }
@@ -288,6 +293,22 @@ describe('Microsoft 设备码登录：配置校验与错误处理', () => {
     // 用一个新的服务实例重新触发（上一次已拿到 mc 令牌但 xsts 失败，无副作用）
     const second = makeService();
     await expect(second.service.loginWithDeviceCode()).resolves.toMatchObject({ name: 'TestPlayer' });
+  });
+
+  it('Minecraft 因 Client ID 未在白名单返回 403 Invalid app registration 时给出专门提示', async () => {
+    state.mcLoginMode = 'invalid_app';
+    const { service } = makeService();
+    await expect(service.loginWithDeviceCode()).rejects.toMatchObject({ code: 'MC_APP_NOT_ALLOWLISTED' });
+    try {
+      await service.loginWithDeviceCode();
+    } catch (error) {
+      expect(error).toBeInstanceOf(LauncherError);
+      expect((error as LauncherError).message).toContain('Invalid app registration');
+      expect((error as LauncherError).message).toContain('Client ID');
+      expect((error as LauncherError).suggestion).toContain('aka.ms/AppRegInfo');
+    }
+    // 失败时不应保存账号
+    await expect(fsp.access(path.join(tmpRoot, 'accounts.json'))).rejects.toThrow();
   });
 
   it('未拥有 Minecraft 时给出 NOT_OWNED 可读错误', async () => {

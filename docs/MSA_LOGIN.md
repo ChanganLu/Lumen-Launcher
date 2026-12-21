@@ -48,6 +48,25 @@ lumen account remove <玩家名> # 移除本地保存的该账号凭据
 
 桌面端也可以验证指定账号：登录完成后在账号卡片上确认显示的玩家名 / UUID 是否与你期望的账号一致；CLI 可用上面的 `--expected-name/--expected-uuid` 做硬校验（例如填写你希望登录的玩家名与 UUID，不匹配时命令会报错退出并显示实际登录的账号）。
 
+## 重要：HTTP 403 `Invalid app registration`（Client ID 白名单）
+
+如果你已经完成 Azure 应用注册与“允许公共客户端流”配置，设备码登录后微软页面也提示“已登录”，但启动器最后仍报错：
+
+```
+换取 Minecraft 访问令牌失败（HTTP 403：Invalid app registration, see https://aka.ms/AppRegInfo for more information）
+```
+
+这**不是** Azure 应用配置错误，也不是账户没有购买游戏。原因是：Mojang 对可以调用 `https://api.minecraftservices.com/authentication/login_with_xbox` 的 Microsoft Entra 应用（Client ID）实行**白名单（allowlist）**。新注册的 Azure 应用默认不在名单内，无论 Entra 里的账户类型、公共客户端流、重定向 URI、API 权限如何设置，最后一步都会被 Minecraft 服务以 403 拒绝。HMCL、Prism 等启动器能直接登录，是因为它们使用的是早已获批、长期在名单内的自己的 Client ID。
+
+**处理办法**（任选其一，推荐第 1 条）：
+
+1. **向 Mojang 申请把该 Client ID 加入白名单**：打开官方页面 <https://aka.ms/AppRegInfo>（即 <https://help.minecraft.net/hc/en-us/articles/16254801392141>），按页面说明填写应用审批表单（该页面内的申请表单入口是 Microsoft Forms；Microsoft Q&A 2026-08 的案例中，开发者提交后收到 Mojang Enforcement 的邮件，确认应用符合条件并被加入白名单；也有案例被指引联系 Xbox Developer / ID@Xbox，且审批不保证通过、需要等待）。提交时如实说明这是个人/实验性启动器、附上你的 Application (client) ID 与用途即可。获批后回到启动器用**同一个 Client ID**重新登录，无需改动任何配置。
+2. 在等待审批期间继续使用**离线账号**（设置 → 账号 → 离线账号），或先用其它已获批准的启动器登录游戏。
+
+> 不要复用 HMCL、Prism 等其它启动器的 Client ID：各项目明确要求使用各自注册的 ID，复用他人 Client ID 不符合规则，也可能随时被撤销或导致账号风险。
+>
+> 启动器已把该错误单独识别为 `MC_APP_NOT_ALLOWLISTED`，并在数据目录 `logs/launcher.log` 中记录各阶段结果（设备码 → Xbox Live → XSTS → login_with_xbox，不含令牌），便于确认失败位置。
+
 ## 令牌与隐私
 
 - 启动器只向微软申请 `XboxLive.signin offline_access` 范围；不读取邮件、联系人等任何其它数据。
@@ -67,6 +86,7 @@ lumen account remove <玩家名> # 移除本地保存的该账号凭据
 | 这是未成年账户，需要加入 Microsoft 家庭组（XErr 2148916238） | 让家长/监护人通过 <https://account.microsoft.com/family> 把该账户加入家庭组。 |
 | 该账户所在地区不支持 Xbox Live（XErr 2148916235） | 检查 Microsoft 账户资料中的国家/地区设置。 |
 | 该 Microsoft 账户未拥有 Minecraft Java 版，或尚未创建游戏档案 | 确认登录的是已购买 Java 版的账户，并在 <https://www.minecraft.net> 创建过档案。 |
+| Minecraft 服务拒绝了当前 Microsoft 应用 Client ID（HTTP 403：Invalid app registration） | 你的微软登录与 Xbox/XSTS 授权均已成功，但该 Client ID 不在 Mojang 的 Minecraft Services 白名单中（新 Azure 应用默认如此，与 Entra 配置无关）。请按上文“HTTP 403 Invalid app registration”一节的流程通过 <https://aka.ms/AppRegInfo> 提交审批，获批后用同一 Client ID 重试；期间可继续使用离线账号。 |
 | Microsoft 登录凭据已过期或已被撤销 | 刷新令牌失效（例如改了密码/撤销授权），在账号页面重新登录即可。 |
 | 启动时提示尚未登录 Microsoft 账号 | 账号模式是「Microsoft 正版账号」但还没有活跃账号：先登录，或切回「离线账号」。 |
 

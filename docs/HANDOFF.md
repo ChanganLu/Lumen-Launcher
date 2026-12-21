@@ -1,7 +1,19 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-21，版本 v0.3.0，分支 master）**
-> 新会话请先读本“v0.3.0 交接”节，再读下方 v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-22，版本 v0.3.1，分支 master）**
+> 新会话请先读本“v0.3.1 排障更新”，再读下方 v0.3.0 / v0.2.0 交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.3.1 排障更新：真实正版登录被 `login_with_xbox` 403 拒绝（根因：Client ID 白名单）
+
+- **用户反馈**：用户在 Azure 注册了自己的 Client ID；Microsoft 页面提示“你现在已登录到 Lumen Launcher”，但启动器报登录失败；同一账号在 HMCL 可正常登录正版。
+- **定位过程**：检查 `%APPDATA%\LumenLauncher\data`（`config.json` 已有用户填写的 `auth.msClientId`、`account.type=microsoft`、主题 light/blue，无 `accounts.json`）；Node fetch 直连 3 个下游端点可达；对照 HMCL `auth/microsoft/MicrosoftService.java` 与 `OAuth.java`，scope/RpsTicket/XSTS/identityToken 格式一致。为桌面端补上 `<数据目录>/logs/launcher.log` 文件日志与各阶段日志后，用用户已保存的 Client ID 运行 `lumen account login --expected-name 19tmn_Lu --expected-uuid fc5ba3c3-161f-445f-b1ee-af45913384c6` 让用户完成一次设备码授权，得到真实日志：
+  - 设备码获取/轮询成功（用户授权后拿到 Microsoft 令牌，scope=XboxLive.signin）
+  - Xbox Live `user/authenticate` 成功；XSTS `xsts/authorize` 成功
+  - `POST https://api.minecraftservices.com/authentication/login_with_xbox` → **HTTP 403** `{"errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo for more information"}`
+- **根因**：Minecraft Services 对可调用其认证接口的 Entra 应用 Client ID 实行 **allowlist**，新注册的 Azure 应用默认不在名单内，与 Entra 配置（账户类型、公共客户端流、重定向 URI、API 权限）无关。HMCL 可用是因为它使用自己早已获批的 Client ID。官方指引为 <https://aka.ms/AppRegInfo>（= <https://help.minecraft.net/hc/en-us/articles/16254801392141>）：按页面提交应用审批表单（Microsoft Q&A 2026-08 获批案例给出的表单入口为 `https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=v4j5cvGGr0GRqy180BHbR-ajEQ1td1ROpz00KtS8Gd5UNVpPTkVLNFVROVQxNkdRMEtXVjNQQjdXVC4u`，提交后收到 Mojang Enforcement 邮件确认加入 allow list；审批不保证通过且需等待；另有案例被指到 Xbox Developer / ID@Xbox）。不要复用 HMCL 等其它启动器的 Client ID。
+- **代码改动（v0.3.1）**：`MinecraftAuthChain.loginWithXbox` 识别 403 `Invalid app registration` → 抛 `MC_APP_NOT_ALLOWLISTED`，message 说明已通过微软登录/Xbox/XSTS，suggestion 引导 `aka.ms/AppRegInfo` 审批流程并可继续用离线账号；`MicrosoftAuthChain`/`MicrosoftOAuthClient` 支持注入 Logger；桌面端 `main.ts` 增加 `createDesktopLogger(dataDir)` 写入 `<数据目录>/logs/launcher.log`（≤2MB 轮转，不含令牌）；`auth.test.ts` 新增 403 白名单映射用例（现共 110 个测试）；`docs/MSA_LOGIN.md` 增加“HTTP 403 Invalid app registration（Client ID 白名单）”专节与错误表条目；`docs/PITFALLS.md` 第 18 条。
+- **当前状态/下一步**：等待用户决定是否通过官方表单申请白名单（或提供已获批的 Client ID）；获批前真实正版登录在最后一步必然 403，离线账号与其余功能不受影响。获批后无需改代码：在 设置→账号 或 `lumen account login` 用同一 Client ID 重试即可；成功后可用 `--expected-name/--expected-uuid` 或桌面账号卡片核对玩家名/UUID 是否与 `19tmn_Lu` / `fc5ba3c3-161f-445f-b1ee-af45913384c6` 一致，再真实启动。用户数据目录中 `account.type` 仍为 `microsoft`（登录未成功故未保存账号），需要时可切回离线。
+- **提醒**：不要把“403 Invalid app registration”再误判为网络/账号问题；也不再向用户建议复用其它启动器的 Client ID。桌面端日志已可用，后续排障请先看 `<数据目录>/logs/launcher.log`。
 
 ## v0.3.0 交接（本轮新增：正版账号登录、可修改文件/资源目录、颜色主题）
 
