@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+allowBuilds:
+  esbuild: true
+  electron: true
+minimumReleaseAgeExclude:
+  - vite@8.4.5

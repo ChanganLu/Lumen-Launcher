@@ -1,0 +1,23 @@
+{
+  "name": "lumen-launcher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lumen Launcher - Minecraft Java Edition launcher (core + CLI + desktop UI)",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "pnpm --filter @lumen/core test",
+    "build": "pnpm build:cli && pnpm build:desktop",
+    "build:cli": "pnpm --filter @lumen/cli build",
+    "build:desktop": "pnpm --filter @lumen/desktop build",
+    "start": "pnpm --filter @lumen/desktop start",
+    "lumen": "node packages/cli/dist/cli.mjs",
+    "example:minimal": "node scripts/minimal-example.mjs",
+    "e2e": "pnpm --filter @lumen/desktop e2e"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

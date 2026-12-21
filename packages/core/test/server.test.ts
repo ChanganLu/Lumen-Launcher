@@ -1,0 +1,171 @@
+import fsp from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  Downloader,
+  EULA_TEMPLATE,
+  EULA_URL,
+  LauncherError,
+  ResourceLibrary,
+  SERVER_PROPERTIES_TEMPLATE,
+  ServerManager,
+  hashBuffer,
+  parseEulaState,
+  type ServerProviders,
+} from '../src/index';
+
+const jarPayload = Buffer.from('PK\u0003\u0004 fake paper server jar '.repeat(50));
+const jarMd5 = hashBuffer(jarPayload, ['md5']).md5!;
+
+let httpServer: http.Server;
+let baseUrl = '';
+let tmpRoot = '';
+let serveMode: 'good' | 'corrupt' = 'good';
+let requestCount = 0;
+
+beforeAll(async () => {
+  httpServer = http.createServer((req, res) => {
+    requestCount++;
+    if (req.url === '/download/paper.jar') {
+      res.writeHead(200);
+      res.end(serveMode === 'good' ? jarPayload : Buffer.concat([Buffer.from('X'), jarPayload.subarray(1)]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const address = httpServer.address();
+  if (!address || typeof address === 'string') throw new Error('no address');
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+});
+
+beforeEach(async () => {
+  tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'lumen-server-test-'));
+  serveMode = 'good';
+  requestCount = 0;
+});
+
+afterEach(async () => {
+  await fsp.rm(tmpRoot, { recursive: true, force: true });
+});
+
+function makeManager(overrides?: { buildDownload?: Partial<{ url: string; md5: string; sha256: string; size: number }> }): ServerManager {
+  const library = new ResourceLibrary(tmpRoot);
+  const downloader = new Downloader({ concurrency: 2, retriesPerUrl: 0, retryDelayMs: 5 });
+  const fakeProviders = {
+    listVersions: async () => ['26.4.1', '1.21.11'],
+    listBuilds: async () => [{ build: '133', channel: 'STABLE' }],
+    resolveBuild: async () => ({
+      build: '133',
+      channel: 'STABLE',
+      javaMajor: 21,
+      download: {
+        filename: 'paper-1.21.11-133.jar',
+        url: `${baseUrl}/download/paper.jar`,
+        md5: jarMd5,
+        size: jarPayload.byteLength,
+        ...overrides?.buildDownload,
+      },
+    }),
+  } as unknown as ServerProviders;
+  return new ServerManager({
+    dataDir: tmpRoot,
+    library,
+    providers: fakeProviders,
+    getDownloader: () => downloader,
+    resolveUrls: (url) => [url],
+  });
+}
+
+describe('EULA 解析与模板', () => {
+  it('识别 eula=true/false/缺失', () => {
+    expect(parseEulaState(null)).toBe('missing');
+    expect(parseEulaState('eula=false\n')).toBe('declined');
+    expect(parseEulaState('# comment\neula = TRUE\n')).toBe('accepted');
+    expect(parseEulaState('eula=true\n')).toBe('accepted');
+    expect(parseEulaState('nothing here')).toBe('declined');
+  });
+
+  it('默认模板不静默接受 EULA，并包含协议地址', () => {
+    expect(EULA_TEMPLATE).toContain(EULA_URL);
+    expect(EULA_TEMPLATE).toMatch(/^eula=false$/m);
+    expect(parseEulaState(EULA_TEMPLATE)).toBe('declined');
+    expect(SERVER_PROPERTIES_TEMPLATE).toContain('server-port=25565');
+    expect(SERVER_PROPERTIES_TEMPLATE).toContain('online-mode=true');
+  });
+});
+
+describe('ServerManager', () => {
+  it('创建服务端：校验哈希下载、复制到独立目录、生成模板且不自动同意 EULA', async () => {
+    const manager = makeManager();
+    const progress: string[] = [];
+    const details = await manager.create(
+      { name: 'My Paper Server', type: 'paper', minecraft: '1.21.11' },
+      { onProgress: (p) => progress.push(String(p.phase)) },
+    );
+
+    expect(details.id).toBe('my-paper-server');
+    expect(details.dir).toBe(path.join(tmpRoot, 'servers', 'my-paper-server'));
+    expect(details.dir.startsWith(path.join(tmpRoot, 'servers'))).toBe(true);
+    // 与客户端实例目录严格分离
+    await expect(fsp.access(path.join(tmpRoot, 'instances'))).rejects.toThrow();
+
+    expect(await fsp.readFile(details.jarPath)).toEqual(jarPayload);
+    expect(details.jar.filename).toBe('paper-1.21.11-133.jar');
+    expect(details.eulaState).toBe('declined');
+    const eulaText = await fsp.readFile(details.eulaPath, 'utf8');
+    expect(eulaText).toContain('eula=false');
+    const props = await fsp.readFile(details.propertiesPath, 'utf8');
+    expect(props).toContain('motd=A Minecraft Server');
+    expect(props).toContain('level-type=minecraft\\:normal');
+    expect(details.eulaAcceptedAt).toBeNull();
+    expect(progress).toContain('server');
+    expect(progress).toContain('done');
+
+    // 资源库中登记了服务端对象
+    const library = new ResourceLibrary(tmpRoot);
+    const index = await library.loadIndex();
+    const serverObject = Object.values(index.objects).find((o) => o.kind === 'server');
+    expect(serverObject?.hash).toBe(hashBuffer(jarPayload, ['md5']).md5);
+    expect(await library.hasObject(serverObject!.hash)).toBe(true);
+  });
+
+  it('未显式确认时拒绝写入 eula=true；确认后写入并保留原模板', async () => {
+    const manager = makeManager();
+    const details = await manager.create({ name: 'Eula Test', type: 'paper', minecraft: '1.21.11' });
+    await expect(manager.acceptEula(details.id, { confirmed: false })).rejects.toMatchObject({ code: 'EULA_CONFIRMATION_REQUIRED' });
+    await expect(manager.acceptEula(details.id, {} as unknown as { confirmed: boolean })).rejects.toBeInstanceOf(LauncherError);
+    expect((await manager.get(details.id)).eulaState).toBe('declined');
+
+    const accepted = await manager.acceptEula(details.id, { confirmed: true });
+    expect(accepted.eulaState).toBe('accepted');
+    expect(accepted.eulaAcceptedAt).toBeTruthy();
+    const text = await fsp.readFile(accepted.eulaPath, 'utf8');
+    expect(text).toMatch(/^eula=true$/m);
+    expect(text).toContain(EULA_URL);
+    // server.properties 不被覆盖
+    expect(await fsp.readFile(accepted.propertiesPath, 'utf8')).toContain('server-port=25565');
+  });
+
+  it('下载内容哈希不匹配时报错，不生成服务端目录', async () => {
+    const manager = makeManager({ buildDownload: { md5: '0'.repeat(32) } });
+    await expect(manager.create({ name: 'Bad Hash', type: 'paper', minecraft: '1.21.11' })).rejects.toMatchObject({ code: 'DOWNLOAD_FAILED' });
+    await expect(fsp.access(path.join(tmpRoot, 'servers', 'bad-hash'))).rejects.toThrow();
+  });
+
+  it('列表与查找', async () => {
+    const manager = makeManager();
+    await manager.create({ name: 'Server A', type: 'paper', minecraft: '1.21.11' });
+    await manager.create({ name: 'Server A', type: 'paper', minecraft: '1.21.11' });
+    const list = await manager.list();
+    expect(list.map((s) => s.id).sort()).toEqual(['server-a', 'server-a-2']);
+    await expect(manager.get('nope')).rejects.toMatchObject({ code: 'SERVER_NOT_FOUND' });
+  });
+});

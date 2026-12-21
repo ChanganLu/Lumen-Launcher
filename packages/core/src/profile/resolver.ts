@@ -1,0 +1,597 @@
+import crypto from 'node:crypto';
+import {
+  cfFileHashes,
+  cfLoaderName,
+  cfLoaderType,
+  type CfFile,
+  type CfMod,
+  type CurseForgeClient,
+} from '../curseforge/client';
+import { errorMessage, LauncherError } from '../errors';
+import { resolveLibraries, type ResolvedLibraryFile } from '../mojang/libraries';
+import { mergeLoaderProfile } from '../mojang/effectiveVersion';
+import type { MojangService } from '../mojang/mojangService';
+import { createRuleEnvironment } from '../mojang/rules';
+import { mavenKey, parseMavenName, type VersionJson } from '../mojang/versionJson';
+import type { FabricService } from '../loaders/fabric';
+import type { ResourceLibrary } from '../library/resourceLibrary';
+import { silentLogger, type Logger } from '../logger';
+import type { ModrinthClient, ModrinthProject, ModrinthVersion } from '../modrinth/client';
+import {
+  channelRank,
+  filterVersionsForProfile,
+  pickPrimaryFile,
+  selectVersionForProfile,
+  stabilityRank,
+  type ProjectKind,
+  type StabilityChannel,
+} from '../modrinth/select';
+import { normalizeHash } from '../net/downloader';
+import type { PlatformInfo } from '../platform';
+import {
+  loaderDisplayName,
+  type LockedLibrary,
+  type LockedModFile,
+  type Profile,
+  type ProfileLock,
+  type Requirement,
+} from './schema';
+
+export interface ProfileResolverOptions {
+  mojang: MojangService;
+  fabric: FabricService;
+  modrinth: ModrinthClient;
+  getCurseForge: () => CurseForgeClient;
+  library: ResourceLibrary;
+  platform: PlatformInfo;
+  logger?: Logger;
+}
+
+interface ResolvedRequirement {
+  lock: LockedModFile;
+  modrinthVersion?: ModrinthVersion;
+  cfFile?: CfFile;
+}
+
+interface QueueItem {
+  req: Requirement;
+  dependencyOf?: string;
+}
+
+function sha1Hex(text: string): string {
+  return crypto.createHash('sha1').update(text, 'utf8').digest('hex');
+}
+
+function toLockedLibrary(file: ResolvedLibraryFile): LockedLibrary {
+  const locked: LockedLibrary = {
+    name: file.name,
+    path: file.path,
+    url: file.url,
+    source: file.source,
+  };
+  if (file.sha1) locked.sha1 = file.sha1;
+  if (file.sha256) locked.sha256 = file.sha256;
+  if (file.sha512) locked.sha512 = file.sha512;
+  if (file.md5) locked.md5 = file.md5;
+  if (file.size !== undefined) locked.size = file.size;
+  if (file.isNativeExtract) locked.isNativeExtract = true;
+  if (file.extractExclude && file.extractExclude.length > 0) locked.extractExclude = file.extractExclude;
+  return locked;
+}
+
+function libraryKey(name: string): string {
+  const maven = parseMavenName(name);
+  return maven ? mavenKey(maven) : name;
+}
+
+function cfStabilityRank(releaseType: number): number {
+  switch (releaseType) {
+    case 1:
+      return 3;
+    case 2:
+      return 2;
+    case 3:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function cfReleaseTypeName(releaseType: number): LockedModFile['versionType'] {
+  switch (releaseType) {
+    case 1:
+      return 'release';
+    case 2:
+      return 'beta';
+    case 3:
+      return 'alpha';
+    default:
+      return 'unknown';
+  }
+}
+
+function cfFileMatches(file: CfFile, mcVersion: string, loaderName: string | null, kind: ProjectKind): boolean {
+  const versions = file.gameVersions ?? [];
+  if (!versions.includes(mcVersion)) return false;
+  if (kind === 'mod' && loaderName) {
+    return versions.some((v) => v.toLowerCase() === loaderName.toLowerCase());
+  }
+  return true;
+}
+
+/**
+ * Profile 解析器：把「配置 + 模组名/手动固定项」解析为确定的锁文件内容：
+ * MC 版本 JSON、加载器版本与 profile、实际生效的库列表、资源索引、以及模组/资源包选中的具体版本与哈希。
+ */
+export class ProfileResolver {
+  private readonly mojang: MojangService;
+  private readonly fabric: FabricService;
+  private readonly modrinth: ModrinthClient;
+  private readonly getCurseForge: () => CurseForgeClient;
+  private readonly library: ResourceLibrary;
+  private readonly platform: PlatformInfo;
+  private readonly logger: Logger;
+
+  constructor(options: ProfileResolverOptions) {
+    this.mojang = options.mojang;
+    this.fabric = options.fabric;
+    this.modrinth = options.modrinth;
+    this.getCurseForge = options.getCurseForge;
+    this.library = options.library;
+    this.platform = options.platform;
+    this.logger = options.logger ?? silentLogger;
+  }
+
+  async resolve(profile: Profile, options?: { signal?: AbortSignal }): Promise<ProfileLock> {
+    const signal = options?.signal;
+    const mc = profile.minecraft;
+
+    // 1. 原版版本 JSON
+    const { json: vanillaJson, entry: versionEntry } = await this.mojang.getVersionJson(mc, { signal });
+    if (!vanillaJson.downloads?.client?.url || !vanillaJson.downloads.client.sha1) {
+      throw new LauncherError(`Minecraft ${mc} 的版本 JSON 缺少客户端下载信息`, {
+        code: 'VERSION_UNSUPPORTED',
+        suggestion: '该版本可能过于古老或不是标准客户端版本，请更换其它版本。',
+      });
+    }
+    const clientInfo = vanillaJson.downloads.client;
+
+    // 2. 加载器
+    let loaderProfile: VersionJson | null = null;
+    let loaderProfileRaw: string | null = null;
+    let loaderVersion: string | undefined;
+    switch (profile.loader.type) {
+      case 'vanilla':
+        break;
+      case 'fabric': {
+        loaderVersion = profile.loader.version?.trim() || (await this.fabric.latestStableLoader(mc));
+        await this.fabric.assertCompatible(mc, loaderVersion, { signal });
+        const result = await this.fabric.getProfileJson(mc, loaderVersion, { signal });
+        loaderProfile = result.json;
+        loaderProfileRaw = result.raw;
+        break;
+      }
+      case 'forge':
+      case 'neoforge':
+        throw new LauncherError(`${loaderDisplayName(profile.loader.type)} 加载器尚未支持`, {
+          code: 'LOADER_NOT_IMPLEMENTED',
+          suggestion: '当前版本请使用 Fabric 或原版；Forge / NeoForge 支持计划在后续版本中加入。',
+        });
+      default:
+        throw new LauncherError(`未知的加载器类型：${String(profile.loader.type)}`, {
+          code: 'LOADER_UNKNOWN',
+          suggestion: '请选择原版或 Fabric。',
+        });
+    }
+
+    // 3. 合并版本 JSON 并解析库
+    const effectiveJson = mergeLoaderProfile(vanillaJson, loaderProfile);
+    const env = createRuleEnvironment(this.platform, {});
+    const vanillaRes = resolveLibraries(vanillaJson.libraries ?? [], env, this.platform, 'minecraft', this.logger);
+    const loaderRes = loaderProfile
+      ? resolveLibraries(loaderProfile.libraries ?? [], env, this.platform, 'loader', this.logger)
+      : { classpath: [] as ResolvedLibraryFile[], natives: [] as ResolvedLibraryFile[], warnings: [] as string[] };
+    const classpathMap = new Map<string, ResolvedLibraryFile>();
+    for (const lib of vanillaRes.classpath) classpathMap.set(libraryKey(lib.name), lib);
+    for (const lib of loaderRes.classpath) classpathMap.set(libraryKey(lib.name), lib);
+    const libraries = [...classpathMap.values()];
+    const natives = [...vanillaRes.natives, ...loaderRes.natives];
+    for (const warning of [...vanillaRes.warnings, ...loaderRes.warnings]) {
+      this.logger.warn(`[resolve] ${warning}`);
+    }
+    if (libraries.length === 0) {
+      throw new LauncherError(`Minecraft ${mc} 的版本 JSON 没有可用的依赖库`, {
+        code: 'VERSION_UNSUPPORTED',
+        suggestion: '请更换其它游戏版本。',
+      });
+    }
+
+    // 4. 资源索引（校验并缓存/入库）
+    const assetIndexInfo = vanillaJson.assetIndex;
+    if (!assetIndexInfo?.url || !assetIndexInfo.sha1 || !assetIndexInfo.id) {
+      throw new LauncherError(`Minecraft ${mc} 的版本 JSON 缺少资源索引信息`, {
+        code: 'VERSION_UNSUPPORTED',
+        suggestion: '请更换其它游戏版本。',
+      });
+    }
+    await this.mojang.getAssetIndex(assetIndexInfo, { signal });
+
+    // 5. 日志配置
+    let logging: ProfileLock['logging'];
+    const loggingClient = vanillaJson.logging?.client;
+    if (loggingClient?.file?.url) {
+      logging = {
+        argument: loggingClient.argument,
+        sha1: loggingClient.file.sha1.toLowerCase(),
+        size: loggingClient.file.size,
+        url: loggingClient.file.url,
+        name: loggingClient.file.id,
+      };
+    }
+
+    // 6. JVM 要求
+    const javaVersion = vanillaJson.javaVersion ?? { component: 'jre-legacy', majorVersion: 8 };
+
+    // 7. 模组 / 资源包
+    const mods = await this.resolveRequirements(profile.mods, 'mod', mc, profile.loader.type, { signal });
+    const resourcepacks = await this.resolveRequirements(profile.resourcepacks, 'resourcepack', mc, profile.loader.type, { signal });
+
+    // 8. 生效版本 JSON、加载器 profile 入库
+    const effectiveSha1 = await this.library.addBuffer(Buffer.from(JSON.stringify(effectiveJson), 'utf8'), {
+      kind: 'effective_version',
+      name: `${profile.id}:${effectiveJson.id}`,
+    });
+    let loaderProfileSha1: string | undefined;
+    if (loaderProfileRaw) {
+      loaderProfileSha1 = sha1Hex(loaderProfileRaw);
+      if (!(await this.library.hasObject(loaderProfileSha1))) {
+        await this.library.putBufferWithHash(Buffer.from(loaderProfileRaw, 'utf8'), loaderProfileSha1, {
+          kind: 'loader_profile',
+          name: `fabric-${mc}-${loaderVersion}`,
+        });
+      }
+    }
+    await this.library.saveIndex();
+
+    const lock: ProfileLock = {
+      resolvedAt: new Date().toISOString(),
+      platform: this.platform.runtimePlatformKey,
+      minecraft: {
+        version: mc,
+        versionJsonSha1: versionEntry.sha1.toLowerCase(),
+        client: { url: clientInfo.url, sha1: clientInfo.sha1.toLowerCase(), size: clientInfo.size },
+        assetIndex: {
+          id: assetIndexInfo.id,
+          sha1: assetIndexInfo.sha1.toLowerCase(),
+          url: assetIndexInfo.url,
+          totalSize: assetIndexInfo.totalSize,
+        },
+        java: { component: javaVersion.component, majorVersion: javaVersion.majorVersion },
+      },
+      loader: {
+        type: profile.loader.type,
+        version: loaderVersion,
+        effectiveVersionId: effectiveJson.id,
+        mainClass: effectiveJson.mainClass,
+        profileSha1: loaderProfileSha1,
+        effectiveVersionJsonSha1: effectiveSha1,
+      },
+      libraries: libraries.map(toLockedLibrary),
+      natives: natives.map(toLockedLibrary),
+      logging,
+      mods,
+      resourcepacks,
+    };
+    return lock;
+  }
+
+  private async resolveRequirements(
+    requirements: Requirement[],
+    kind: ProjectKind,
+    mcVersion: string,
+    loaderType: Profile['loader']['type'],
+    options?: { signal?: AbortSignal },
+  ): Promise<LockedModFile[]> {
+    if (requirements.length === 0) return [];
+    if (kind === 'mod' && loaderType === 'vanilla') {
+      throw new LauncherError('原版配置不能添加模组', {
+        code: 'LOADER_REQUIRED',
+        suggestion: '请把配置的加载器改为 Fabric，或移除模组后重试。',
+      });
+    }
+    const projectCache = new Map<string, ModrinthProject>();
+    const results: LockedModFile[] = [];
+    const seen = new Set<string>();
+    const queue: QueueItem[] = requirements.map((req) => ({ req }));
+
+    while (queue.length > 0) {
+      const item = queue.shift()!;
+      const req: Requirement = item.req;
+      const resolved =
+        req.source === 'curseforge'
+          ? await this.resolveCurseForge(req, kind, mcVersion, loaderType, item.dependencyOf, options)
+          : await this.resolveModrinth(req, kind, mcVersion, loaderType, projectCache, item.dependencyOf, options);
+      const lock = resolved.lock;
+      const keyById = `${lock.source}:id:${(lock.projectId ?? lock.project).toLowerCase()}`;
+      const keyBySlug = `${lock.source}:slug:${lock.project.toLowerCase()}`;
+      if (seen.has(keyById) || seen.has(keyBySlug)) continue;
+      seen.add(keyById);
+      seen.add(keyBySlug);
+      results.push(lock);
+
+      // 收集必需依赖（仅模组）
+      if (kind === 'mod') {
+        if (req.source === 'modrinth' && resolved.modrinthVersion) {
+          for (const dep of resolved.modrinthVersion.dependencies ?? []) {
+            if (dep.dependency_type !== 'required') continue;
+            if (!dep.project_id && !dep.version_id) continue;
+            queue.push({
+              req: {
+                source: 'modrinth',
+                project: dep.project_id ?? dep.version_id ?? '',
+                projectId: dep.project_id ?? undefined,
+                mode: dep.version_id ? 'pinned' : 'auto',
+                pinnedVersionId: dep.version_id ?? undefined,
+                channel: 'release',
+              },
+              dependencyOf: lock.project,
+            });
+          }
+        }
+        if (req.source === 'curseforge' && resolved.cfFile) {
+          for (const dep of resolved.cfFile.dependencies ?? []) {
+            if (dep.relationType !== 3) continue;
+            queue.push({
+              req: { source: 'curseforge', project: String(dep.modId), mode: 'auto', channel: 'release' },
+              dependencyOf: lock.project,
+            });
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  private async getModrinthProject(projectIdOrSlug: string, cache: Map<string, ModrinthProject>, signal?: AbortSignal): Promise<ModrinthProject> {
+    const key = projectIdOrSlug.toLowerCase();
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const project = await this.modrinth.getProject(projectIdOrSlug, { signal });
+    cache.set(key, project);
+    cache.set(project.id.toLowerCase(), project);
+    cache.set(project.slug.toLowerCase(), project);
+    return project;
+  }
+
+  private async resolveModrinth(
+    req: Requirement,
+    kind: ProjectKind,
+    mcVersion: string,
+    loaderType: Profile['loader']['type'],
+    projectCache: Map<string, ModrinthProject>,
+    dependencyOf: string | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<ResolvedRequirement> {
+    const signal = options?.signal;
+    const loaderName = loaderType === 'vanilla' ? undefined : loaderType;
+    const channel: StabilityChannel = req.channel ?? 'release';
+    const displayName = req.title ?? req.project;
+
+    let version: ModrinthVersion;
+    let project: ModrinthProject;
+
+    if (req.mode === 'pinned' && req.pinnedVersionId) {
+      version = await this.modrinth.getVersion(req.pinnedVersionId, { signal });
+      const versionProject = await this.getModrinthProject(version.project_id, projectCache, signal);
+      if (req.projectId && req.projectId.toLowerCase() !== version.project_id.toLowerCase()) {
+        throw new LauncherError(`固定的版本 ${req.pinnedVersionId} 不属于项目「${displayName}」`, {
+          code: 'VERSION_PROJECT_MISMATCH',
+          suggestion: '请重新展开手动覆盖并选择正确的版本。',
+        });
+      }
+      if (!version.game_versions?.includes(mcVersion)) {
+        throw new LauncherError(
+          `「${versionProject.title}」的所选版本 ${version.version_number} 不支持 Minecraft ${mcVersion}`,
+          {
+            code: 'NO_MATCHING_VERSION',
+            suggestion: `该版本支持的 MC 版本为：${version.game_versions.join('、') || '未知'}。请改选其它版本或调整游戏版本。`,
+          },
+        );
+      }
+      if (kind === 'mod') {
+        if (!loaderName || loaderType === 'vanilla') {
+          throw new LauncherError('原版配置不能添加模组', {
+            code: 'LOADER_REQUIRED',
+            suggestion: '请把配置的加载器改为 Fabric，或移除模组。',
+          });
+        }
+        if (!version.loaders?.includes(loaderName)) {
+          throw new LauncherError(`「${versionProject.title}」的所选版本 ${version.version_number} 不支持加载器 ${loaderName}`, {
+            code: 'NO_MATCHING_VERSION',
+            suggestion: `该版本支持的加载器为：${version.loaders.join('、') || '未知'}。请改选其它版本，或调整配置的加载器。`,
+          });
+        }
+      }
+      project = versionProject;
+    } else {
+      const projectIdent = req.project || req.projectId || '';
+      // 先取项目信息（校验项目类型并展示标题）
+      project = await this.getModrinthProject(projectIdent, projectCache, signal);
+      if (dependencyOf === undefined && project.project_type !== kind) {
+        const actual = project.project_type === 'resourcepack' ? '资源包' : project.project_type === 'mod' ? '模组' : project.project_type;
+        const target = kind === 'mod' ? '模组' : '资源包';
+        throw new LauncherError(`「${project.title}」是${actual}，不能添加到${target}列表`, {
+          code: 'PROJECT_TYPE_MISMATCH',
+          suggestion: `请将「${project.title}」添加到对应的列表中。`,
+        });
+      }
+      const versions = await this.modrinth.listVersions(project.id, {
+        mcVersion,
+        loader: kind === 'mod' ? loaderName : undefined,
+        signal,
+      });
+      let picked = selectVersionForProfile(versions, { mcVersion, loader: loaderName, projectKind: kind, channel });
+      if (!picked) {
+        // 诊断：区分“完全没有匹配版本”与“只有 beta/alpha”
+        const all = await this.modrinth.listVersions(project.id, { signal });
+        const matching = filterVersionsForProfile(all, { mcVersion, loader: loaderName, projectKind: kind });
+        if (matching.length === 0) {
+          throw new LauncherError(
+            `「${project.title}」没有适用于 Minecraft ${mcVersion}${loaderName && kind === 'mod' ? ` + ${loaderName}` : ''} 的版本`,
+            {
+              code: 'NO_MATCHING_VERSION',
+              suggestion: '该模组暂不支持当前 MC 版本或加载器。可以更换游戏版本/加载器，或移除该模组。',
+            },
+          );
+        }
+        const available = [...new Set(matching.map((v) => v.version_type))].join('、');
+        throw new LauncherError(
+          `「${project.title}」在 Minecraft ${mcVersion} 下没有 ${channel} 通道的版本（现有通道：${available}）`,
+          {
+            code: 'NO_RELEASE_VERSION',
+            suggestion: `展开「${project.title}」的手动覆盖，改选可用的 ${available} 版本，或把自动通道调整为更低稳定级别后重新解析。`,
+          },
+        );
+      }
+      version = picked;
+    }
+
+    const file = pickPrimaryFile(version);
+    if (!file) {
+      throw new LauncherError(`「${project.title}」的版本 ${version.version_number} 没有可下载的文件`, {
+        code: 'MOD_FILE_MISSING',
+        suggestion: '请改选其它版本，或联系模组作者。',
+      });
+    }
+    const sha1 = normalizeHash(file.hashes?.sha1);
+    const sha512 = normalizeHash(file.hashes?.sha512);
+    if (!sha1 && !sha512) {
+      throw new LauncherError(`「${project.title}」的版本文件缺少校验哈希，无法安全下载`, {
+        code: 'MISSING_HASH',
+        suggestion: '请改选其它版本。',
+      });
+    }
+
+    const lock: LockedModFile = {
+      source: 'modrinth',
+      project: project.slug || req.project,
+      projectId: project.id,
+      title: project.title,
+      versionId: version.id,
+      versionNumber: version.version_number,
+      versionType: version.version_type,
+      filename: file.filename,
+      url: file.url,
+      sha1,
+      sha512,
+      size: file.size,
+      gameVersions: version.game_versions,
+      loaders: version.loaders,
+      mode: req.mode,
+      channel: req.mode === 'auto' ? channel : undefined,
+    };
+    if (dependencyOf) lock.dependencyOf = dependencyOf;
+    return { lock, modrinthVersion: version };
+  }
+
+  private async resolveCurseForge(
+    req: Requirement,
+    kind: ProjectKind,
+    mcVersion: string,
+    loaderType: Profile['loader']['type'],
+    dependencyOf: string | undefined,
+    options?: { signal?: AbortSignal },
+  ): Promise<ResolvedRequirement> {
+    const signal = options?.signal;
+    const cf = this.getCurseForge();
+    const loaderName = loaderType === 'vanilla' ? null : cfLoaderName(loaderType);
+    const loaderTypeCode = loaderType === 'vanilla' ? null : cfLoaderType(loaderType);
+    const channel: StabilityChannel = req.channel ?? 'release';
+    const displayName = req.title ?? req.project;
+
+    let mod: CfMod;
+    const numericId = /^\d+$/.test(req.project) || (req.projectId && /^\d+$/.test(req.projectId) && req.project === req.projectId);
+    if (numericId) {
+      mod = await cf.getMod(req.projectId ?? req.project, { signal });
+    } else {
+      const found = await cf.getModBySlug(req.project, { signal });
+      if (!found) {
+        throw new LauncherError(`CurseForge 上找不到模组「${req.project}」`, {
+          code: 'PROJECT_NOT_FOUND',
+          suggestion: '请确认模组 slug 是否正确，以及 CurseForge API Key 是否有效；也可以改用 Modrinth 来源。',
+        });
+      }
+      mod = found;
+    }
+
+    let file: CfFile;
+    if (req.mode === 'pinned' && req.pinnedVersionId) {
+      file = await cf.getFile(mod.id, req.pinnedVersionId, { signal });
+      if (!file.gameVersions?.includes(mcVersion)) {
+        throw new LauncherError(`「${mod.name}」的所选文件 ${file.displayName} 不支持 Minecraft ${mcVersion}`, {
+          code: 'NO_MATCHING_VERSION',
+          suggestion: '请改选其它文件版本。',
+        });
+      }
+    } else {
+      const files = await cf.listFiles(mod.id, { gameVersion: mcVersion, modLoaderType: loaderTypeCode ?? undefined, pageSize: 50, signal });
+      const matching = files.filter((f) => cfFileMatches(f, mcVersion, kind === 'mod' ? loaderName : null, kind));
+      const minRank = channelRank(channel);
+      const allowed = matching
+        .filter((f) => cfStabilityRank(f.releaseType) >= minRank)
+        .sort((a, b) => Date.parse(b.fileDate) - Date.parse(a.fileDate));
+      if (allowed.length === 0) {
+        if (matching.length === 0) {
+          throw new LauncherError(
+            `「${mod.name}」没有适用于 Minecraft ${mcVersion}${loaderName && kind === 'mod' ? ` + ${loaderName}` : ''} 的文件`,
+            {
+              code: 'NO_MATCHING_VERSION',
+              suggestion: '该模组暂不支持当前 MC 版本或加载器；可以更换版本/加载器，或移除该模组。',
+            },
+          );
+        }
+        throw new LauncherError(`「${mod.name}」在 Minecraft ${mcVersion} 下没有 ${channel} 通道的文件`, {
+          code: 'NO_RELEASE_VERSION',
+          suggestion: '展开该模组的手动覆盖，改选 beta/alpha 文件，或调整自动通道。',
+        });
+      }
+      file = allowed[0]!;
+    }
+
+    const downloadUrl = file.downloadUrl ?? (await cf.getDownloadUrl(mod.id, file.id, { signal }));
+    const { sha1, md5 } = cfFileHashes(file);
+    if (!sha1 && !md5) {
+      throw new LauncherError(`「${mod.name}」的文件 ${file.displayName} 缺少校验哈希，无法安全下载`, {
+        code: 'MISSING_HASH',
+        suggestion: '请改选其它文件版本。',
+      });
+    }
+
+    const lock: LockedModFile = {
+      source: 'curseforge',
+      project: mod.slug || String(mod.id),
+      projectId: String(mod.id),
+      title: mod.name,
+      versionId: String(file.id),
+      versionNumber: file.displayName || file.fileName,
+      versionType: cfReleaseTypeName(file.releaseType),
+      filename: file.fileName,
+      url: downloadUrl,
+      sha1,
+      md5,
+      size: file.fileLength || undefined,
+      gameVersions: file.gameVersions,
+      loaders: loaderName ? [loaderName] : [],
+      mode: req.mode,
+      channel: req.mode === 'auto' ? channel : undefined,
+    };
+    if (dependencyOf) lock.dependencyOf = dependencyOf;
+    void displayName;
+    return { lock, cfFile: file };
+  }
+}
+
+export function describeResolveError(error: unknown): string {
+  if (error instanceof LauncherError) return error.suggestion ? `${error.message} ${error.suggestion}` : error.message;
+  return errorMessage(error);
+}
