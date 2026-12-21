@@ -83,7 +83,7 @@ packages/
     src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
     e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
-docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）
+docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）/ APP_REVIEW.md（英文，面向 Mojang 应用审批的说明）
 scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 ```
 

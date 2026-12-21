@@ -3,6 +3,13 @@
 > **交接状态（最新：2026-12-22，版本 v0.3.1，分支 master）**
 > 新会话请先读本“v0.3.1 排障更新”，再读下方 v0.3.0 / v0.2.0 交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
 
+## v0.3.3 发布准备：英文 README、审核说明与推送 GitHub
+
+- `README.md` 重写为英文，突出 “personal, non-commercial, educational / personal learning project”，说明为何使用 Microsoft/Xbox Live/Minecraft Services API、数据与隐私处理、项目结构与限制；新增英文 `docs/APP_REVIEW.md` 供审核者查看（API 用途表、凭据处理、代码位置索引、测试覆盖、当前状态）。
+- `docs/HANDOFF.md` 中具体的玩家名/UUID 已替换为占位符（公开仓库不记录个人游戏身份；登录后仍可用 CLI `--expected-name/--expected-uuid` 由用户现场传入校验）。
+- 本地分支由 `master` 重命名为 `main`，远程 `origin = git@github.com:ChanganLu/Lumen-Launcher.git`（本机 SSH 密钥已认证为 ChanganLu），推送全部历史提交；仓库为 public、默认分支 main。
+- 用户在填写 Mojang AppID 审批表单：Client ID = Azure 应用注册的 Application (client) ID；Directory (tenant) ID 在 Azure 门户 → 应用注册 → 该应用 → 概述（Overview）页的 “Directory (tenant) ID” 字段复制（GUID）。表单第 7 项填仓库 URL，第 8 项可参考 `docs/APP_REVIEW.md` 撰写。
+
 ## v0.3.1 排障更新：真实正版登录被 `login_with_xbox` 403 拒绝（根因：Client ID 白名单）
 
 - **用户反馈**：用户在 Azure 注册了自己的 Client ID；Microsoft 页面提示“你现在已登录到 Lumen Launcher”，但启动器报登录失败；同一账号在 HMCL 可正常登录正版。

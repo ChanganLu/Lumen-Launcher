@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.3.3] - 2026-12-22
+
+### 文档补充（发布准备）
+
+- `README.md` 改为英文，明确本项目是个人、非商业、学习用途的 Minecraft Java 版启动器，列出所用 Microsoft / Xbox Live / Minecraft Services API 及用途、数据与隐私处理方式、构建方法与限制；新增英文审核说明 `docs/APP_REVIEW.md`（项目性质、所需 API 与原因、凭据处理、代码位置索引、当前状态）。
+- 将当前仓库推送至 GitHub 公开仓库 `https://github.com/ChanganLu/Lumen-Launcher`（默认分支 `main`），用作 Mojang AppID 审批表单的“Associated website or domain”。
+- 清理 `docs/HANDOFF.md` 中的个人玩家名/UUID 等标识符。
+
 ## [0.3.1] - 2026-12-22
 
 ### 修复与改进
