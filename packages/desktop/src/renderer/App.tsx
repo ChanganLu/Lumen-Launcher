@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AppInfo, JobProgress, LumenEvent } from '../shared/api';
+import type { AppInfo, JobProgress, LumenEvent, ServerProcessInfo } from '../shared/api';
 import type { LaunchState, LaunchStateInfo, LauncherConfig, ConfigPatch } from '@lumen/core';
 import { call, onEvent } from './lib';
 import { ToastContext, ToastStack, makeToastApi, type ToastItem } from './ui';
@@ -13,6 +13,12 @@ type PageId = 'profiles' | 'servers' | 'library' | 'settings';
 export interface LaunchRuntime {
   state?: LaunchState;
   info?: LaunchStateInfo;
+  logs: string[];
+}
+
+export interface ServerRuntime {
+  state?: ServerProcessInfo['state'];
+  info?: ServerProcessInfo;
   logs: string[];
 }
 
@@ -31,6 +37,7 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, JobProgress>>({});
   const [launchRuntime, setLaunchRuntime] = useState<Record<string, LaunchRuntime>>({});
+  const [serverRuntime, setServerRuntime] = useState<Record<string, ServerRuntime>>({});
   const [runningIds, setRunningIds] = useState<string[]>([]);
   const toastIdRef = useRef(1);
 
@@ -55,10 +62,27 @@ export function App() {
     let cancelled = false;
     (async () => {
       try {
-        const [info, cfg] = await Promise.all([call<AppInfo>('app.info'), call<LauncherConfig>('config.get')]);
+        const [info, cfg, runningServers] = await Promise.all([
+          call<AppInfo>('app.info'),
+          call<LauncherConfig>('config.get'),
+          call<ServerProcessInfo[]>('servers.running').catch(() => [] as ServerProcessInfo[]),
+        ]);
         if (cancelled) return;
         setAppInfo(info);
         setConfig(cfg);
+        if (runningServers.length > 0) {
+          setServerRuntime((prev) => {
+            const next = { ...prev };
+            for (const serverInfo of runningServers) {
+              next[serverInfo.serverId] = {
+                state: serverInfo.state,
+                info: serverInfo,
+                logs: serverInfo.recentLogs ?? [],
+              };
+            }
+            return next;
+          });
+        }
         await refreshRunning();
       } catch (error) {
         if (!cancelled) setBootError(error instanceof Error ? error.message : String(error));
@@ -91,6 +115,18 @@ export function App() {
         } else if (event.state === 'exited' || event.state === 'failed') {
           setRunningIds((prev) => prev.filter((id) => id !== event.profileId));
         }
+      } else if (event.type === 'server-log') {
+        setServerRuntime((prev) => {
+          const current = prev[event.serverId] ?? { logs: [] };
+          const logs = [...current.logs, event.line];
+          if (logs.length > 800) logs.splice(0, logs.length - 800);
+          return { ...prev, [event.serverId]: { ...current, logs } };
+        });
+      } else if (event.type === 'server-state') {
+        setServerRuntime((prev) => {
+          const current = prev[event.serverId] ?? { logs: [] };
+          return { ...prev, [event.serverId]: { ...current, state: event.info.state, info: event.info } };
+        });
       }
     });
     return off;
@@ -209,7 +245,7 @@ export function App() {
               clearLaunchRuntime={clearLaunchRuntime}
             />
           ) : null}
-          {page === 'servers' ? <ServersPage progressMap={progressMap} /> : null}
+          {page === 'servers' ? <ServersPage progressMap={progressMap} serverRuntime={serverRuntime} /> : null}
           {page === 'library' ? <LibraryPage progressMap={progressMap} /> : null}
           {page === 'settings' ? (
             <SettingsPage

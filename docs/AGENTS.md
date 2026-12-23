@@ -16,13 +16,13 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 13 个测试文件 / 137 个测试） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 15 个测试文件 / 148 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
 | 启动桌面端 | `pnpm start`（前置 `pnpm build:desktop`） |
 | 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时目录：通过 `LUMEN_USER_DATA_DIR` 隔离 Electron userData 与初始数据目录，覆盖配置/模组/主题/账号/共享存储/资源库与数据目录迁移）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录（`LUMEN_DATA_DIR`）做深色/浅色主题视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
-| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`） |
+| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`）；服务端 `server start/import-profile`；世界 `world scan/list/import-profile/import-server/remove` |
 | 最小示例 | `pnpm example:minimal`（见下） |
 
 ### 最小示例（指定 MC 版本 + 加载器创建 Profile，自动下载并启动到主菜单）
@@ -64,6 +64,7 @@ packages/
       library/usage.ts      引用计数扫描（仅展示）
       library/materialize.ts      物化策略：CopyStrategy / SharedStrategy（硬链接/符号链接，实验性开关门控）
       library/installer.ts  期望文件清单、分阶段下载入库、物化、轻量校验（stat 缓存+按需哈希）、修复
+      library/worlds.ts     WorldStore（<libraryRoot>/worlds.json）世界路径引用记录、WorldView/导入结果类型、文件夹名清洗、level.dat 检测（扫描不复制世界文件）
       mojang/*              版本清单、版本 JSON、rules、libraries 解析、资源索引、Java 运行时、MojangService
       loaders/fabric.ts     Fabric Meta：加载器列表、游戏版本列表、profile JSON、Maven 校验侧车补全、兼容性校验、fabric-installer 信息
       loaders/forge.ts      Forge：maven-metadata / promotions（推荐/latest）、安装器信息与 .sha1
@@ -78,7 +79,7 @@ packages/
       launch/natives.ts     natives 目录规划与旧版 zip 解压（防路径穿越）
       launch/javaSelect.ts  Java 探测、选择与自动下载
       launch/launcher.ts    GameLauncher：解析→校验→补全→解析账号（离线/正版，经 resolveAuth 注入）→选择 Java→构建命令→spawn；日志命令经 redactCommand 脱敏
-      server/*              服务端分发源（Paper Fill v3 / Purpur / Vanilla）与 ServerManager（Fabric/Forge/NeoForge 安装、删除实例需确认且不动 CAS、服务端模组 Modrinth/CurseForge/本地导入、server.json v2 兼容 v1、EULA 显式确认）
+      server/*              服务端：providers（Paper Fill v3 / Purpur / Vanilla）、ServerManager（Fabric/Forge/NeoForge 安装、自动端口分配、删除需确认不动 CAS、模组、server.json v2）、ports.ts（server-port 解析/写入/端口探测与自动分配）、serverRunner.ts（子进程启动/日志/就绪检测/stdin stop 优雅停止/强制结束/退出清理）
       context.ts            LauncherContext：聚合全部服务并提供高层操作
     test/                   vitest 单测与本地 HTTP 路由的端到端集成测试（全部离线可跑）
   cli/                      @lumen/cli —— 命令行入口（esbuild 打包为单文件 dist/cli.mjs）
@@ -86,7 +87,7 @@ packages/
     src/main/main.ts        主进程：窗口、IPC（lumen:invoke）、事件推送（lumen:event）
     src/preload/preload.ts  contextBridge 暴露 window.lumen（invoke + onEvent）
     src/shared/api.ts       IPC 方法与事件类型
-    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog 本地导入检查/强制导入弹窗；LibraryPickerDialog 从资源库选择模组/资源包弹窗；服务端模组面板）
+    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog；LibraryPickerDialog；ImportProfileServerDialog 从配置导入服务端；WorldsSection 世界引用列表/复制弹窗；服务端卡片启动/停止/控制台）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
     e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
 docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）/ APP_REVIEW.md（英文，面向 Mojang 应用审批的说明）
@@ -105,17 +106,22 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `server.test.ts` / `curseforge.test.ts`：EULA 模板与显式确认、服务端创建与哈希校验、CurseForge API Key 要求与解析。
   - `importers.test.ts`：semver/Maven 范围、NeoForge 版本映射/排序、Fabric/Forge/NeoForge/Quilt/旧 `mcmod.info` 模组检查、资源包格式检查、内置格式表、ServerManager v1 兼容/删除确认与 CAS 保留/`SERVER_NO_MODS`/本地模组导入-拒绝-强制-移除清理-重复添加。
   - `library-mods.test.ts`：模组适用侧（Modrinth client_side/server_side 映射、Fabric environment、旧 mcmod.info 标记、Forge 默认未知）、元数据读取 `inspectImportMetadata`、侧不匹配作为不兼容原因、`pickLibraryFileName`、资源库元数据保存/不覆盖已有字段、服务端从资源库导入（兼容/强制/重复/不存在/类型不符）。
+  - `server-process.test.ts`：端口解析/setServerPort/allocateServerPort；ServerRunner EULA 与端口占用拒绝、mock 子进程启动参数/日志文件/Done 就绪/stdin stop 优雅停止/就绪前异常退出；importProfileToServer 保留版本/加载器、过滤仅客户端模组与资源包、forceKeep 标记。
+  - `worlds.test.ts`：扫描 Profile/服务端世界只写 worlds.json 不复制 level.dat；Profile→Profile 复制/目标存在拒绝/改名/覆盖/同位置拒绝；Server↔Profile 双向复制、移除记录不删文件、来源缺失报 WORLD_SOURCE_MISSING。
   - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、403 `Invalid app registration` 白名单错误映射、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
   - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
-- 预期输出：`Test Files 13 passed (13)`，`Tests 137 passed (137)`。
-- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端新建弹窗加载真实版本/构建列表、资源库导入按钮与重建索引。
+- 预期输出：`Test Files 15 passed (15)`，`Tests 148 passed (148)`。
+- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框与新建弹窗、资源库导入按钮/世界管理区域与重建索引。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
 ## 关键约定
 
 - **本地模组/资源包导入**：先做版本/加载器检查（Fabric semver / Forge·NeoForge Maven 范围 / `mcmod.info` / 资源包 `pack.mcmeta` 与内置格式表）；不兼容默认拒绝，需用户显式确认后强制导入（UI 勾选复选框 / CLI `--force`）。文件存 CAS（`source:'local'`、`pinnedVersionId=sha1`），Profile `Requirement.local` 记录 `allowIncompatible`/`reasons`；强制导入的文件启动时在日志/UI 警告但由游戏/加载器决定是否报错；原版配置不能导入模组（资源包不受限）；Quilt 只识别提示不支持；本地条目不可远端版本覆盖。见 PITFALLS #24。
 - **模组适用侧与资源库导入**：`ModSide = client | server | both | unknown`；资源库 `LibraryObjectMeta.side`（模组必有）+ `modId/version/format`。Fabric `environment`（缺省 `*` → both）、旧 `mcmod.info` 的 `clientSideOnly/serverSideOnly`、Modrinth `client_side/server_side` 可判断；**Forge/NeoForge mods.toml 无标准模组级侧字段 → unknown**（不要用依赖项 `side` 推断）。`ImportTarget.environment`（默认 client / 服务端为 server）参与导入检查：仅客户端模组 → 服务端或仅服务端模组 → 客户端会给出不兼容原因，允许强制导入。旧资源库模组缺 side 时由 `listLibraryFiles`/检查/导入读取字节补全（`inspectImportMetadata`；unknown 也缓存）；`registerObject` 只覆盖已定义字段。从资源库导入：`importFileToLibrary`、`listLibraryFiles`、`inspectLibraryImport`/`importLibraryObject`（Profile）、`inspectServerLibraryMod`/`importServerLibraryMod`（服务端）；条目为 `source:'local'`，若资源库仅有非 SHA1 对象则补写 SHA1 对象，文件名由 `pickLibraryFileName` 生成（标题 → modId-version.jar）。CLI：`library import/list`、`profile import-library`、`server import-library-mod`。见 PITFALLS #25–#27。
+- **服务端进程与端口**：`ServerRunner`（`context.startServer/stopServer/...`）启动前检查 EULA 已同意、端口空闲（`probePortAvailable`）、启动文件存在，用 `JavaService.ensureJava` 选 Java 后在服务端目录 spawn（jar 型 `-jar <jar> nogui`；Forge/NeoForge `@user_jvm_args.txt @win/unix_args.txt nogui`），stdout/stderr 行收集最近 300 行并写 `<serverDir>/logs/lumen-server-*.log`，`Done (...)!` 才置 running；停止默认 stdin `stop\n` 等待（默认 20s）超时/force 强杀；桌面端事件 `server-log`/`server-state`，`before-quit` 先尝试停止全部运行中服务端；运行中禁止删除服务端（`SERVER_RUNNING`）与切换数据目录（`DATA_DIR_BUSY`）。创建服务端时 `allocateServerPort` 从 25565 起自动避让已有实例 `server.properties` 端口与系统占用（`isPortAvailable` 可注入测试）；`ServerDetails.port/levelName` 解析自 server.properties；启动时端口被占用报 `SERVER_PORT_IN_USE`。见 PITFALLS #28–#29。
+- **从配置导入服务端**：`context.importProfileToServer({profileId, name?, forceKeep?})` 保留 MC 版本与 loader 类型/版本，遍历 `profile.mods` 判定 side（local.side → 锁文件 side → CAS 本地元数据 → unknown），过滤仅客户端模组与全部资源包（`skippedClientMods`/`skippedResourcepacks`），`forceKeep`（project/projectId/`source:project`/title/local modId）强制保留并给本地条目写入 `allowIncompatible`+原因，逐个 `addServerMod`，失败收集 `failedMods`。UI `ImportProfileServerDialog`；CLI `server import-profile`。见 PITFALLS #30。
+- **世界（路径引用）**：`WorldStore` 在 `<libraryRoot>/worlds.json` 记录来源（profile/server + sourceId + relativePath），`scanWorlds` 只扫描 Profile `saves/*` 与服务端 `<level-name>`（需 `level.dat`）并记录路径，不哈希/不复制/不统计大小；`importWorldToProfile` 复制到目标 Profile `saves/<name>`（可 `targetName`），`importWorldToServer` 复制到服务端 `<level-name>`；目标存在默认 `WORLD_TARGET_EXISTS`（`overwrite` 才先删后复制，永久删除）、同位置 `WORLD_SAME_LOCATION`、来源/目标运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`）；`removeWorld` 只删记录。UI LibraryPage `WorldsSection`；CLI `world scan/list/remove/import-profile/import-server`。见 PITFALLS #31。
 - **Forge / NeoForge**：解析会运行官方安装器（`loader-installs/client-<type>-<mc>-<ver>`，marker `.lumen-installed.json`），Forge 客户端带 URL 为空但由安装器本地生成的 `localArtifact`（`net.minecraftforge:forge:...:client`），必须从安装目录校验并 `addBuffer` 入库 CAS（PITFALLS #20）。NeoForge 官方 Maven 不可达时自动重打包安装器为 BMCLAPI 镜像（含 `+`→`%2B`）并用 `ensureObject` 预下载依赖库到 CAS 再复制到安装目录（429 退避），锁文件 URL 还原官方（PITFALLS #19）。
 - **服务端**：`ServerManager` 支持 vanilla/paper/purpur/fabric/forge/neoforge；`server.json` v2（`launch`、`loaderVersion`、`mods`/`lockedMods`）兼容旧 v1。删除必须 `{confirmed:true}`（UI 二次确认 / CLI `--yes`），只删 `servers/<id>` 不动资源库。仅 Fabric/Forge/NeoForge 可加模组（其它 `SERVER_NO_MODS`），模组下载入库后复制到 `mods/`，移除时只删此前接管的过期文件；EULA 仍只能显式确认后写入 `eula=true`（PITFALLS #23）。
 - **所有下载必须校验哈希**（Mojang 元数据/库/资源为 SHA1，Modrinth 优先 SHA1+SHA512，Paper 为 SHA256，Purpur 仅发布 MD5；无哈希的一律拒绝并报 `MISSING_HASH`）。下载先写带随机后缀的临时文件，校验通过后原子重命名；失败按次数重试并回退到另一个下载源（官方 ↔ BMCLAPI）。
@@ -138,12 +144,13 @@ accounts.json               Microsoft 正版账号（公开身份 + plain: 前�
 profiles/<id>.json          Profile 锁文件（人类可读 JSON；可含 instanceDir 自定义实例目录）
 library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）
 library/index.json          对象元数据（kind/name/source/size/verified…；模组另有 side/modId/version/format）
+library/worlds.json         世界路径引用记录（WorldRecord[]；只记录来源与相对路径，不含世界文件本体）
 library/usage.json          引用计数（hash → {count, profiles[]}，仅展示）
 meta/                       版本清单、版本 JSON、资源索引、加载器 profile/版本缓存（forge-versions/promotions、neoforge-versions、fabric-game-versions 等）、pack_formats.json（可选缓存）、JRE 清单与运行时（meta/jre/）
 loader-installs/            Forge / NeoForge 客户端加载器安装目录（client-<type>-<mc>-<ver>/，含 versions/ 与 libraries/，供解析与入库）
 instances/<profileId>/      客户端实例（复制或共享的 libraries/ assets/ versions/ mods/ resourcepacks/ log4j2.xml natives/ logs/ .lumen/；若 Profile 指定 instanceDir 则改为该目录）
 （<Electron userData>/launcher-location.json：数据目录指针，仅桌面端使用，不在数据目录内）
-servers/<serverId>/         服务端实例（server.properties、eula.txt、server.json；jar 型含服务端 jar，Fabric 含 fabric-server-launch.jar/server.jar/libraries/，Forge/NeoForge 含 libraries/.../win_args.txt|unix_args.txt、run.bat/run.sh、user_jvm_args.txt；模组型含 mods/），与客户端实例严格分离
+servers/<serverId>/         服务端实例（server.properties、eula.txt、server.json；jar 型含服务端 jar，Fabric 含 fabric-server-launch.jar/server.jar/libraries/，Forge/NeoForge 含 libraries/.../win_args.txt|unix_args.txt、run.bat/run.sh、user_jvm_args.txt；模组型含 mods/；主世界 <level-name>/；启动日志 logs/lumen-server-*.log），与客户端实例严格分离
 ```
 
 ## 跨平台说明

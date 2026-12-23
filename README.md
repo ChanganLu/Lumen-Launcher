@@ -30,7 +30,10 @@ Other network access is limited to public, official content APIs used to downloa
 - **Mod side annotation & importing from the library**: mods in the content-addressed library are tagged with their intended side — client-only, server-only, both, or unknown — derived from Fabric `environment`, legacy `mcmod.info` flags and Modrinth’s `client_side`/`server_side` (Forge/NeoForge `mods.toml` has no standard mod-level side flag, so local Forge/NeoForge files stay "unknown"). Side mismatches are reported as incompatibilities during local/library imports (and can be force-imported). Profiles and Fabric/Forge/NeoForge servers can import already-stored mods or resource packs directly **from the library** (without searching online or picking a local path again); a local file can also be saved to the library first from the Library page or with `lumen library import`.
 - **Microsoft account sign-in**: device-code flow, Xbox Live → XSTS → Minecraft token chain, automatic token refresh, multiple accounts. Offline accounts remain available for local testing. Access tokens are redacted from logs.
 - **Game launch**: builds classpath/JVM/game arguments from the version JSON, plans natives directories, selects or downloads a suitable Java runtime, validates the instance before launch and repairs missing/corrupt files from the resource library.
-- **Servers**: creates Paper (Fill v3 API), Purpur, Fabric, Forge, NeoForge or Vanilla server instances in a directory separate from client instances, verifies downloaded files / installer output, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation. Server instances can be deleted after confirmation (the shared library is never deleted), and Fabric/Forge/NeoForge servers support adding/removing mods (Modrinth, CurseForge with the user's key, or local files with the same compatibility check and force-import flow).
+- **Servers**: creates Paper (Fill v3 API), Purpur, Fabric, Forge, NeoForge or Vanilla server instances in a directory separate from client instances, verifies downloaded files / installer output, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation. Server instances can be deleted after confirmation (the shared library is never deleted), and Fabric/Forge/NeoForge servers support adding/removing mods (Modrinth, CurseForge with the user's key, local files, or library objects with the same compatibility check and force-import flow).
+- **Server process control & ports**: start/stop servers directly from the desktop app (managed background process with live console output and graceful `stop` via stdin, falling back to force-kill on timeout) or foreground via CLI `lumen server start`. On creation each server automatically gets a free port starting at 25565 (skipping ports configured on other instances and ports already bound on the system); startup re-checks the port and reports a readable error if it is occupied.
+- **Import a server from a game profile**: keep the profile's Minecraft version and loader/loader version, automatically filter out client-only mods and resource packs (servers do not load client resource packs), and optionally force-keep specific client-only mods (the server/loader will report an error at startup if they are incompatible). Failed mods are reported without aborting the import.
+- **Worlds in the library (path references)**: the library can scan and record worlds from profiles (`saves/<world>`) and servers (`level-name`) **without copying or hashing large world folders**; when importing into another profile or a server, the target copies the world folder. Existing targets are protected unless overwrite is explicitly enabled, and running games/servers are refused to avoid copying live saves.
 - **Experimental shared storage** (off by default): hard links / symbolic links into the resource library, gated behind a two-step confirmation with explicit risk text; turning it off restores real file copies.
 - **Directories & themes**: configurable data directory, library directory and per-profile instance directory; dark/light/system themes with five accent colors.
 
@@ -43,8 +46,8 @@ packages/core        @lumen/core — platform-independent launcher core (no Elec
   src/mojang         version manifest/JSON, rules, asset index, Java runtime
   src/loaders        Fabric, Forge, NeoForge services and LoaderInstallerService (installer client/server flows)
   src/importer       local mod/resource pack inspection and bundled pack-format table
-  src/modrinth, src/curseforge, src/server (Paper/Purpur/Fabric/Forge/NeoForge/Vanilla, mods, delete), src/launch, src/profile
-  test               137 unit/integration tests (vitest, offline with local mock servers)
+  src/modrinth, src/curseforge, src/server (Paper/Purpur/Fabric/Forge/NeoForge/Vanilla, ports, process runner, mods, delete), src/library (CAS, worlds.json path references), src/launch, src/profile
+  test               148 unit/integration tests (vitest, offline with local mock servers)
 packages/cli         @lumen/cli — command-line interface (Profile / library / Java / account / server)
 packages/desktop     @lumen/desktop — Electron + React desktop UI (Profiles / Servers / Library / Settings)
 docs/                reviewer notes, architecture/build notes, pitfalls, changelog, handoff notes
@@ -58,7 +61,7 @@ Requirements: Node.js ≥ 20, pnpm 12. (Windows is the primary tested platform; 
 ```bash
 pnpm install          # installs dependencies (see .npmrc for the Electron binary mirror)
 pnpm typecheck        # TypeScript type check
-pnpm test             # 137 unit/integration tests, no external network needed
+pnpm test             # 148 unit/integration tests, no external network needed
 pnpm build            # builds CLI and desktop app
 pnpm start            # launches the Electron desktop app
 pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu
@@ -75,7 +78,7 @@ For a personal Microsoft account, a device-code sign-in requires your own Azure 
 
 ## Status and limitations
 
-Work in progress, built for personal learning. Vanilla, Fabric, Forge and NeoForge client loaders are implemented (Forge/NeoForge installer, resolve, install and dry-run launch verified; a real GUI launch with these two loaders is still to be confirmed). Server process start/stop control, Paper/Purpur plugin management, Quilt, server-side shared hard links, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
+Work in progress, built for personal learning. Vanilla, Fabric, Forge and NeoForge client loaders are implemented (Forge/NeoForge installer, resolve, install and dry-run launch verified; a real GUI launch with these two loaders is still to be confirmed). Servers can be started/stopped while the launcher is running (desktop managed background process or CLI foreground); independent daemon/RCON, Paper/Purpur plugin management, Quilt, server-side shared hard links, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
 
 ## Documentation
 

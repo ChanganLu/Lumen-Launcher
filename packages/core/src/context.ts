@@ -28,6 +28,16 @@ import {
 import { resolveEffectiveStrategy, describeStorage, type EffectiveStrategy } from './library/materialize';
 import { ResourceLibrary, type LibraryObjectMeta, type UsageInfo } from './library/resourceLibrary';
 import { recomputeUsage } from './library/usage';
+import {
+  WorldStore,
+  sanitizeWorldFolderName,
+  worldDirHasLevelDat,
+  worldRecordId,
+  type WorldImportOptions,
+  type WorldImportResult,
+  type WorldRecord,
+  type WorldView,
+} from './library/worlds';
 import { GameLauncher, lockMatchesProfile, type LaunchHandle, type LaunchRequest } from './launch/launcher';
 import { JavaService, type JavaProbe } from './launch/javaSelect';
 import { silentLogger, type Logger } from './logger';
@@ -58,6 +68,12 @@ import {
   type ServerDetails,
   type ServerHooks,
 } from './server/serverManager';
+import {
+  ServerRunner,
+  type ServerProcessInfo,
+  type StartServerOptions,
+  type StopServerOptions,
+} from './server/serverRunner';
 
 export const LAUNCHER_NAME = 'lumen-launcher';
 
@@ -118,6 +134,30 @@ export interface LibraryStats {
   usedObjects: number;
   usageComputedAt: string;
   entries: LibraryEntryView[];
+}
+
+export interface ImportProfileToServerInput {
+  profileId: string;
+  /** 新服务端名称（默认「<配置名> 服务端」） */
+  name?: string;
+  /** 强制保留的仅客户端模组（匹配 project / projectId / source:project / title） */
+  forceKeep?: string[];
+}
+
+export interface ImportProfileToServerResult {
+  server: ServerDetails;
+  importedMods: string[];
+  forcedKeptMods: string[];
+  skippedClientMods: { title: string; project: string; projectId?: string }[];
+  skippedResourcepacks: number;
+  failedMods: { title: string; message: string; suggestion?: string }[];
+}
+
+export interface WorldScanResult {
+  scanned: number;
+  added: number;
+  updated: number;
+  worlds: WorldView[];
 }
 
 /** 资源库中可供导入到 Profile / 服务端的模组或资源包对象 */
@@ -194,6 +234,8 @@ export class LauncherContext {
   readonly gameLauncher: GameLauncher;
   readonly serverProviders: ServerProviders;
   readonly servers: ServerManager;
+  readonly serverRunner: ServerRunner;
+  private readonly worldStore: WorldStore;
   readonly authService: AuthService;
 
   private readonly fetchImpl?: FetchLike;
@@ -202,7 +244,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.5.0';
+    this.launcherVersion = options.launcherVersion ?? '0.6.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -312,6 +354,13 @@ export class LauncherContext {
       mojang: this.mojang,
       logger: this.logger,
     });
+    this.serverRunner = new ServerRunner({
+      servers: this.servers,
+      javaService: () => this.javaService,
+      platform: this.platform,
+      logger: this.logger,
+    });
+    this.worldStore = new WorldStore(() => this.library.root);
   }
 
   get curseForge(): CurseForgeClient {
@@ -338,7 +387,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.5.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -348,7 +397,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.5.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1174,8 +1223,142 @@ export class LauncherContext {
     return this.servers.acceptEula(id, confirmation);
   }
 
-  deleteServer(id: string, confirmation: { confirmed: boolean }): Promise<{ id: string }> {
+  async deleteServer(id: string, confirmation: { confirmed: boolean }): Promise<{ id: string }> {
+    if (this.serverRunner.isRunning(id)) {
+      throw new LauncherError('服务端正在运行中，无法删除', {
+        code: 'SERVER_RUNNING',
+        suggestion: '请先停止该服务端进程，再删除服务端实例。',
+      });
+    }
     return this.servers.deleteServer(id, confirmation);
+  }
+
+  startServer(id: string, options?: StartServerOptions): Promise<ServerProcessInfo> {
+    return this.serverRunner.start(id, options);
+  }
+
+  stopServer(id: string, options?: StopServerOptions): Promise<ServerProcessInfo> {
+    return this.serverRunner.stop(id, options);
+  }
+
+  getServerProcessStatus(id: string): ServerProcessInfo {
+    return this.serverRunner.status(id);
+  }
+
+  listRunningServers(): ServerProcessInfo[] {
+    return this.serverRunner.listRunning();
+  }
+
+  waitForServerExit(id: string): Promise<ServerProcessInfo> {
+    return this.serverRunner.waitForExit(id);
+  }
+
+  sendServerCommand(id: string, command: string): boolean {
+    return this.serverRunner.sendCommand(id, command);
+  }
+
+  async stopAllServers(options?: StopServerOptions): Promise<void> {
+    await this.serverRunner.stopAll(options);
+  }
+
+  killServerProcesses(): void {
+    this.serverRunner.killAll();
+  }
+
+  private async resolveRequirementSide(profile: Profile, req: Requirement): Promise<ModSide> {
+    if (req.local?.side) return req.local.side;
+    const locked = profile.locked?.mods.find(
+      (m) =>
+        m.source === req.source &&
+        ((req.projectId && m.projectId && req.projectId.toLowerCase() === m.projectId.toLowerCase()) ||
+          m.project.toLowerCase() === req.project.toLowerCase()),
+    );
+    if (locked?.side) return locked.side;
+    if (req.source === 'local' && req.local?.sha1 && (await this.library.hasObject(req.local.sha1).catch(() => false))) {
+      try {
+        const bytes = await this.library.readObjectBuffer(req.local.sha1);
+        const meta = inspectImportMetadata(bytes, req.local.filename, 'mod');
+        if (meta.recognized && meta.side) return meta.side;
+      } catch {
+        /* 忽略，按未知处理 */
+      }
+    }
+    return 'unknown';
+  }
+
+  /**
+   * 从游戏配置导入服务端：保留 Minecraft 版本与加载器/加载器版本，过滤仅客户端模组与资源包，
+   * 允许通过 forceKeep 强制保留指定的仅客户端模组（启动时若不匹配由服务端/加载器报错）。
+   */
+  async importProfileToServer(input: ImportProfileToServerInput, hooks?: JobHooks): Promise<ImportProfileToServerResult> {
+    const profile = await this.profiles.get(input.profileId);
+    const serverName = (input.name ?? '').trim() || `${profile.name} 服务端`;
+    const forceSet = new Set((input.forceKeep ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean));
+    const type: ServerType = profile.loader.type;
+    const loaderVersion = profile.locked?.loader.version ?? profile.loader.version;
+    const server = await this.createServer(
+      {
+        name: serverName,
+        type,
+        minecraft: profile.minecraft,
+        ...(profile.loader.type !== 'vanilla' && loaderVersion ? { build: loaderVersion } : {}),
+      },
+      hooks,
+    );
+    const importedMods: string[] = [];
+    const forcedKeptMods: string[] = [];
+    const skippedClientMods: { title: string; project: string; projectId?: string }[] = [];
+    const failedMods: { title: string; message: string; suggestion?: string }[] = [];
+    for (const req of profile.mods) {
+      const title = req.title ?? req.project;
+      const side = await this.resolveRequirementSide(profile, req);
+      const candidates = [req.project, req.projectId ?? '', `${req.source}:${req.project}`, title, req.local?.modId ?? ''].map((v) => v.toLowerCase());
+      const forced = candidates.some((c) => forceSet.has(c));
+      if (side === 'client' && !forced) {
+        skippedClientMods.push({ title, project: req.project, ...(req.projectId ? { projectId: req.projectId } : {}) });
+        continue;
+      }
+      const reqCopy: Partial<Requirement> = {
+        source: req.source,
+        project: req.project,
+        projectId: req.projectId,
+        title: req.title,
+        mode: req.mode,
+        channel: req.channel,
+        pinnedVersionId: req.pinnedVersionId,
+        pinnedVersionNumber: req.pinnedVersionNumber,
+        ...(req.local ? { local: { ...req.local } } : {}),
+      };
+      if (side === 'client' && forced) {
+        forcedKeptMods.push(title);
+        if (reqCopy.local) {
+          reqCopy.local.allowIncompatible = true;
+          reqCopy.local.reasons = [...(reqCopy.local.reasons ?? []), '仅客户端模组（导入服务端时由用户强制保留）'];
+        }
+      }
+      try {
+        await this.addServerMod(server.id, reqCopy, hooks);
+        importedMods.push(title);
+      } catch (error) {
+        const friendly = toUserFacingError(error);
+        failedMods.push({ title, message: friendly.message, ...(friendly.suggestion ? { suggestion: friendly.suggestion } : {}) });
+      }
+    }
+    hooks?.onProgress?.({
+      jobId: hooks?.jobId,
+      phase: 'done',
+      label: `已从配置「${profile.name}」导入服务端「${serverName}」：保留 ${importedMods.length} 个模组，过滤仅客户端模组 ${skippedClientMods.length} 个、资源包 ${profile.resourcepacks.length} 个${forcedKeptMods.length ? `，强制保留 ${forcedKeptMods.length} 个` : ''}${failedMods.length ? `，失败 ${failedMods.length} 个` : ''}`,
+      done: 1,
+      total: 1,
+    });
+    return {
+      server: await this.getServer(server.id),
+      importedMods,
+      forcedKeptMods,
+      skippedClientMods,
+      skippedResourcepacks: profile.resourcepacks.length,
+      failedMods,
+    };
   }
 
   addServerMod(id: string, input: Partial<Requirement>, hooks?: ServerHooks): Promise<ServerDetails> {
@@ -1235,6 +1418,264 @@ export class LauncherContext {
       defaultVersion = versions[0];
     }
     return { versions, defaultVersion };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 世界（资源库只记录路径引用；导入时由目标配置/服务端发起复制）
+  // ---------------------------------------------------------------------------
+
+  private async resolveWorldView(record: WorldRecord): Promise<WorldView> {
+    if (record.sourceKind === 'profile') {
+      let root: string | null = null;
+      let label = `配置 ${record.sourceId}`;
+      try {
+        const profile = await this.profiles.get(record.sourceId);
+        root = this.installer.layout(profile).root;
+        label = `配置「${profile.name}」`;
+      } catch {
+        root = null;
+      }
+      const resolvedPath = root ? path.join(root, ...record.relativePath.split('/')) : null;
+      const available = resolvedPath ? await worldDirHasLevelDat(resolvedPath) : false;
+      return { ...record, resolvedPath, sourceAvailable: root !== null, available, sourceLabel: label };
+    }
+    let dir: string | null = null;
+    let label = `服务端 ${record.sourceId}`;
+    try {
+      const server = await this.servers.get(record.sourceId);
+      dir = server.dir;
+      label = `服务端「${server.name}」`;
+    } catch {
+      dir = null;
+    }
+    const resolvedPath = dir ? path.join(dir, ...record.relativePath.split('/')) : null;
+    const available = resolvedPath ? await worldDirHasLevelDat(resolvedPath) : false;
+    return { ...record, resolvedPath, sourceAvailable: dir !== null, available, sourceLabel: label };
+  }
+
+  private async findWorldRecord(ref: string): Promise<WorldRecord> {
+    const index = await this.worldStore.load();
+    const lower = ref.trim().toLowerCase();
+    const exact = index.worlds.find((w) => w.id.toLowerCase() === lower);
+    if (exact) return exact;
+    const matches = index.worlds.filter((w) => w.id.toLowerCase().startsWith(lower));
+    if (matches.length === 1) return matches[0]!;
+    if (matches.length === 0) {
+      throw new LauncherError(`资源库中没有找到世界记录：${ref}`, {
+        code: 'WORLD_NOT_FOUND',
+        suggestion: '请先运行“扫描世界”（lumen world scan）以记录配置与服务端中的世界。',
+      });
+    }
+    throw new LauncherError(`世界 ID 前缀「${ref}」匹配到多个世界，请输入更长的前缀或完整 ID`, {
+      code: 'WORLD_AMBIGUOUS',
+      suggestion: '使用 lumen world list 查看完整的世界 ID。',
+    });
+  }
+
+  /** 扫描所有 Profile 实例与已安装服务端的世界目录（saves/<world>、<level-name>），只记录路径，不复制/不哈希世界文件 */
+  async scanWorlds(): Promise<WorldScanResult> {
+    const records: WorldRecord[] = [];
+    const scannedAt = new Date().toISOString();
+    const { profiles } = await this.profiles.listWithErrors();
+    for (const profile of profiles) {
+      const root = this.installer.layout(profile).root;
+      const savesDir = path.join(root, 'saves');
+      const entries = await fsp.readdir(savesDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const full = path.join(savesDir, entry.name);
+        if (!(await worldDirHasLevelDat(full))) continue;
+        const relativePath = `saves/${entry.name}`;
+        records.push({
+          formatVersion: 1,
+          id: worldRecordId('profile', profile.id, relativePath),
+          name: entry.name,
+          sourceKind: 'profile',
+          sourceId: profile.id,
+          sourceName: profile.name,
+          relativePath,
+          folderName: entry.name,
+          mcVersion: profile.minecraft,
+          loaderType: profile.loader.type,
+          scannedAt,
+          lastPath: full,
+        });
+      }
+    }
+    const servers = await this.servers.list();
+    for (const server of servers) {
+      const levelName = sanitizeWorldFolderName(server.levelName || 'world');
+      const full = path.join(server.dir, levelName);
+      if (!(await worldDirHasLevelDat(full))) continue;
+      records.push({
+        formatVersion: 1,
+        id: worldRecordId('server', server.id, levelName),
+        name: levelName,
+        sourceKind: 'server',
+        sourceId: server.id,
+        sourceName: server.name,
+        relativePath: levelName,
+        folderName: levelName,
+        mcVersion: server.minecraft,
+        loaderType: server.type,
+        scannedAt,
+        lastPath: full,
+      });
+    }
+    const { added, updated } = await this.worldStore.upsert(records);
+    return { scanned: records.length, added, updated, worlds: await this.listWorlds() };
+  }
+
+  /** 列出资源库中记录的世界（含来源解析路径与可用状态） */
+  async listWorlds(): Promise<WorldView[]> {
+    const index = await this.worldStore.load();
+    const views: WorldView[] = [];
+    for (const record of index.worlds) {
+      views.push(await this.resolveWorldView(record));
+    }
+    views.sort((a, b) => a.name.localeCompare(b.name) || a.sourceLabel.localeCompare(b.sourceLabel));
+    return views;
+  }
+
+  /** 只移除世界记录（不删除任何世界文件） */
+  async removeWorld(id: string): Promise<{ removed: WorldRecord }> {
+    const record = await this.findWorldRecord(id);
+    const removed = await this.worldStore.remove(record.id);
+    if (!removed) {
+      throw new LauncherError(`资源库中没有找到世界记录：${id}`, { code: 'WORLD_NOT_FOUND', suggestion: '请刷新世界列表。' });
+    }
+    return { removed };
+  }
+
+  private assertWorldSourceIdle(record: WorldRecord): void {
+    if (record.sourceKind === 'server') {
+      if (this.serverRunner.isRunning(record.sourceId)) {
+        throw new LauncherError('来源服务端正在运行中，无法复制其世界', {
+          code: 'SERVER_RUNNING',
+          suggestion: '请先停止来源服务端，再导入世界（避免复制到写入中的不完整世界）。',
+        });
+      }
+    } else if (this.gameLauncher.isRunning(record.sourceId)) {
+      throw new LauncherError('来源配置的游戏正在运行中，无法复制其世界', {
+        code: 'GAME_RUNNING',
+        suggestion: '请先关闭正在运行的游戏，再导入世界。',
+      });
+    }
+  }
+
+  private async copyWorldFromRecord(
+    record: WorldRecord,
+    view: WorldView,
+    dest: string,
+    targetLabel: string,
+    options?: WorldImportOptions,
+  ): Promise<WorldImportResult> {
+    const src = view.resolvedPath!;
+    const norm = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+    if (norm(src) === norm(dest)) {
+      throw new LauncherError('来源世界与目标位置相同，无需导入', {
+        code: 'WORLD_SAME_LOCATION',
+        suggestion: '请选择另一个目标配置/服务端，或修改目标世界名称。',
+      });
+    }
+    let exists = false;
+    try {
+      await fsp.stat(dest);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      if (!options?.overwrite) {
+        throw new LauncherError(`目标世界已存在：${dest}`, {
+          code: 'WORLD_TARGET_EXISTS',
+          suggestion: '可改用其它世界名称，或显式启用“覆盖目标世界”（overwrite；会先删除目标世界文件夹，不可撤销）。',
+        });
+      }
+      await fsp.rm(dest, { recursive: true, force: true });
+    }
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    options?.onProgress?.({
+      jobId: options.jobId,
+      phase: 'world',
+      label: `正在复制世界「${record.name}」→ ${targetLabel}…`,
+      bytesDone: 0,
+    });
+    const copied = await copyDirectory(src, dest, {
+      signal: options?.signal,
+      onProgress: (p) => {
+        options?.onProgress?.({
+          jobId: options.jobId,
+          phase: 'world',
+          label: `复制世界「${record.name}」→ ${targetLabel}（已复制 ${p.files} 个文件，${(p.bytes / 1048576).toFixed(1)} MB）`,
+          bytesDone: p.bytes,
+        });
+      },
+    });
+    options?.onProgress?.({
+      jobId: options.jobId,
+      phase: 'done',
+      label: `世界「${record.name}」已复制到 ${targetLabel}：${dest}（${copied.files} 个文件，${(copied.bytes / 1048576).toFixed(1)} MB）`,
+      done: 1,
+      total: 1,
+      bytesDone: copied.bytes,
+    });
+    return {
+      worldId: record.id,
+      worldName: record.name,
+      sourcePath: src,
+      targetPath: dest,
+      files: copied.files,
+      bytes: copied.bytes,
+      links: copied.links,
+    };
+  }
+
+  /** 从资源库世界记录导入/复制到指定 Profile 的 saves/<name>（资源库本身不保存世界文件） */
+  async importWorldToProfile(worldId: string, profileId: string, options?: WorldImportOptions): Promise<WorldImportResult> {
+    const record = await this.findWorldRecord(worldId);
+    const view = await this.resolveWorldView(record);
+    if (!view.available || !view.resolvedPath) {
+      throw new LauncherError(`世界「${record.name}」的来源不可用或缺少 level.dat`, {
+        code: 'WORLD_SOURCE_MISSING',
+        suggestion: `请确认${view.sourceLabel}的世界目录仍然存在且包含 level.dat，然后重新运行“扫描世界”。`,
+      });
+    }
+    this.assertWorldSourceIdle(record);
+    const profile = await this.profiles.get(profileId);
+    if (this.gameLauncher.isRunning(profileId)) {
+      throw new LauncherError('目标配置的游戏正在运行中，无法导入世界', {
+        code: 'GAME_RUNNING',
+        suggestion: '请先关闭正在运行的游戏，再导入世界。',
+      });
+    }
+    const folderName = sanitizeWorldFolderName(options?.targetName?.trim() || record.name || record.folderName);
+    const savesDir = path.join(this.installer.layout(profile).root, 'saves');
+    const dest = path.join(savesDir, folderName);
+    return this.copyWorldFromRecord(record, view, dest, `配置「${profile.name}」`, options);
+  }
+
+  /** 从资源库世界记录导入/复制到服务端的世界目录（level-name） */
+  async importWorldToServer(worldId: string, serverId: string, options?: WorldImportOptions): Promise<WorldImportResult> {
+    const record = await this.findWorldRecord(worldId);
+    const view = await this.resolveWorldView(record);
+    if (!view.available || !view.resolvedPath) {
+      throw new LauncherError(`世界「${record.name}」的来源不可用或缺少 level.dat`, {
+        code: 'WORLD_SOURCE_MISSING',
+        suggestion: `请确认${view.sourceLabel}的世界目录仍然存在且包含 level.dat，然后重新运行“扫描世界”。`,
+      });
+    }
+    this.assertWorldSourceIdle(record);
+    const server = await this.servers.get(serverId);
+    if (this.serverRunner.isRunning(serverId)) {
+      throw new LauncherError('目标服务端正在运行中，无法导入世界', {
+        code: 'SERVER_RUNNING',
+        suggestion: '请先停止该服务端，再导入世界（避免覆盖正在写入的世界存档）。',
+      });
+    }
+    const levelFolder = sanitizeWorldFolderName(server.levelName || 'world');
+    const dest = path.join(server.dir, levelFolder);
+    return this.copyWorldFromRecord(record, view, dest, `服务端「${server.name}」`, options);
   }
 
   /** 把内部错误转为 UI 友好的结构 */

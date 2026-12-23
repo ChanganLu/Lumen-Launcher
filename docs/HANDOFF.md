@@ -1,7 +1,48 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-24，版本 v0.5.0，分支 master）**
-> 新会话请先读下方“v0.5.0 交接”（模组适用侧标注、从资源库导入模组/资源包），再按需阅读 v0.4.0 / v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-24，版本 v0.6.0，分支 master）**
+> 新会话请先读下方“v0.6.0 交接”（服务端进程管理/自动端口、从配置导入服务端、资源库世界管理），再按需阅读 v0.5.0 / v0.4.0 / v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.6.0 交接（2026-12-24：服务端进程管理/自动端口、从配置导入服务端、资源库世界管理）
+
+### 本轮完成内容（均已通过类型检查、148 个测试、构建与 E2E）
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 服务端进程启动/停止 | `ServerRunner`：`start`（EULA/端口/启动文件校验 → `JavaService.ensureJava` → 后台子进程 `nogui`）、实时日志（最近 300 行 + `<serverDir>/logs/lumen-server-*.log`）、识别 `Done` 为 `running`、就绪前退出/`FAILED TO BIND TO PORT` 记 `failed`；`stop` 默认写 stdin `stop\n` 等待退出（默认 20s，超时/force 强杀）；`status/listRunning/waitForExit/sendCommand/stopAll/killAll`。`context.startServer/stopServer/getServerProcessStatus/listRunningServers/waitForServerExit/sendServerCommand/stopAllServers/killServerProcesses`；运行中禁止删除服务端（`SERVER_RUNNING`）与切换数据目录（`DATA_DIR_BUSY`）；Electron `before-quit` 先尝试停止全部服务端（5s 后强制）再退出 | `core/src/server/serverRunner.ts`、`context.ts`、`main.ts` |
+| 服务端桌面端 UI | 卡片新增“启动服务器（后台）”（需已同意 EULA）、“停止服务器…”（确认弹窗）、状态徽标（启动中/运行中/停止中/启动失败）、失败原因横幅、端口/level-name 显示、可折叠 `ServerConsole`（PID/端口/日志路径/自动滚动最近输出）；事件 `server-log`/`server-state`（App.tsx 维护 `serverRuntime`，刷新后 `servers.running` 恢复）；IPC `servers.start/stop/status/running/sendCommand` | `main.ts`、`shared/api.ts`、`App.tsx`、`ServersPage.tsx`、`styles.css` |
+| CLI 服务端启动 | `lumen server start <id> [--memory MB]` 前台流式日志，Ctrl+C 发送 `stop` 优雅停止，失败退出码 1；`server list` 显示端口 | `cli.ts` |
+| 端口分配与自动避让 | `server/ports.ts`：`parseServerPort`/`parseServerProperty`/`setServerPort`/`probePortAvailable`（0.0.0.0 绑定探测）/`allocateServerPort`（从 25565 起跳过已有实例端口与系统占用）。`ServerManager.create` 自动分配端口写入 `server.properties`；`ServerDetails` 新增 `port` 与 `levelName`；`ServerManagerOptions.isPortAvailable` 可注入。启动前再次探测，占用时抛 `SERVER_PORT_IN_USE`（含建议）。**回答用户：旧版本固定 25565 不会避让；现版本创建时自动避让，运行多个由启动器创建的实例默认 25565/25566/…** | `core/src/server/ports.ts`、`serverManager.ts` |
+| 从游戏配置导入服务端 | `context.importProfileToServer({profileId, name?, forceKeep?})`：保留 MC 版本、加载器类型与版本创建服务端（自动端口）；遍历 `profile.mods` 判定 side（`local.side → 锁文件 side → CAS 本地文件元数据 → unknown`）；默认过滤仅客户端模组与全部资源包；`forceKeep`（project/projectId/`source:project`/title/local modId）强制保留仅客户端模组（本地条目写 `allowIncompatible` 与原因）；逐个 `addServerMod`，失败收集 `failedMods` 不中断；返回 `importedMods/forcedKeptMods/skippedClientMods/skippedResourcepacks/failedMods`。IPC `servers.importProfile`；桌面端“从配置导入服务端…”对话框（选择配置、名称、逐模组侧徽标与“强制保留”勾选、资源包提示、进度条、结果汇总）；CLI `server import-profile <profileId> [--name] [--force-keep]...` | `context.ts`、`main.ts`、`ImportProfileServerDialog.tsx`、`ServersPage.tsx`、`cli.ts` |
+| 资源库世界管理（路径引用） | `library/worlds.ts`：`WorldStore`（`<libraryRoot>/worlds.json`，随库移动）、`WorldRecord/WorldView/WorldImportResult`、`worldRecordId`、`sanitizeWorldFolderName`、`worldDirHasLevelDat`。`context.scanWorlds()` 只扫描 Profile 实例 `saves/*` 与服务端 `<level-name>` 目录（要求 `level.dat`）并记录路径/来源/相对路径/元数据（不哈希不复制不统计大小）；`listWorlds` 动态解析当前路径与可用状态；`removeWorld` 只删记录；`importWorldToProfile(worldId, profileId, {targetName?, overwrite?})` 复制到 `saves/<name>`；`importWorldToServer(worldId, serverId, {overwrite?})` 复制到服务端 `<level-name>`；`copyDirectory` 递归复制并提供已复制字节进度；目标已存在默认拒绝 `WORLD_TARGET_EXISTS`、`overwrite` 才先删后复制；同位置 `WORLD_SAME_LOCATION`；来源不可用 `WORLD_SOURCE_MISSING`；来源配置/服务端运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`）。IPC `worlds.scan/list/remove/importProfile/importServer`；桌面端 LibraryPage 新增 `WorldsSection` + `WorldImportDialog`（扫描、列表、路径、可用状态、导入到配置/服务端、覆盖勾选、进度、移除记录）；CLI `world scan/list/remove/import-profile/import-server` | `core/src/library/worlds.ts`、`context.ts`、`main.ts`、`shared/api.ts`、`WorldsSection.tsx`、`LibraryPage.tsx`、`cli.ts` |
+| 版本与文档 | 版本 **0.6.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、UA）；`CHANGELOG.md` 新增 [0.6.0]；`docs/PITFALLS.md` 新增 #28–#31；`docs/AGENTS.md`、`docs/HANDOFF.md`、`README.md`、`docs/APP_REVIEW.md`、`archive/README.md` 更新 | 根配置、`docs/*`、`archive/README.md` |
+
+### 本轮验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**15 个测试文件 / 148 个测试全部通过**（新增 `server-process.test.ts` 7 个：端口解析/写入/分配、ServerRunner EULA/端口/重复启动/日志/就绪/优雅停止/失败退出、importProfileToServer 过滤与强制保留；新增 `worlds.test.ts` 3 个：扫描只写引用不复制、Profile→Profile 复制/冲突/改名/覆盖/同位置、Server↔Profile 复制/移除记录/来源缺失；`server.test.ts` 新增自动端口 25565/25566 及手动改端口避让测试）。原 137 个通过。
+- `pnpm build` 通过；桌面端 `pnpm e2e`（全新临时数据目录）通过，新增“从配置导入服务端”对话框打开与截图（`smoke-16-import-profile-server-dialog.png`）、资源库世界管理区域存在检查。
+- **真实验证（`--data-dir .dev-data`，未触碰真实用户数据目录）**：
+  - 向 `fabric-26-4-1` 加入本地双端模组与仅客户端模组后执行 `server import-profile fabric-26-4-1 --name "Imported Fabric Server"`：真实运行 Fabric 安装器创建 26.4.1 服务端（自动分配端口 25565），保留 `Demo Both Sides`，过滤仅客户端 `sodium` 与 `Demo Client Only`。
+  - `server accept-eula imported-fabric-server --yes` 后通过临时 vitest 冒烟（真实 `LauncherContext.startServer` + Java 25）启动：日志出现 `Starting Minecraft server on *:25565` 与 `Done (2.385s)! For help, type "help"`（状态 running，PID 有效）；`stopServer` 写入 `stop` 后优雅停止，退出码 0、状态 stopped（约 27s 含启动/停止）。
+  - `world scan`：扫描到该服务端主世界 `world`，仅在 `library/worlds.json` 记录路径引用（新增 1）；`world import-profile <worldId> forge-1-21-test --name ImportedServerWorld` 由目标配置复制 26 个文件 / 2.1 MB；不带 `--overwrite` 再次导入报 `WORLD_TARGET_EXISTS` 与建议，带 `--overwrite` 成功；`world remove` 只移除记录（文件保留）。
+  - 验证完成后已删除测试服务端、清理测试 Profile 内的本地测试模组、移除世界记录与复制出的测试世界目录（`.dev-data` 为 gitignored 开发数据）。
+- **回答用户端口问题**：v0.5.0 及以前所有服务端 `server.properties` 固定 `server-port=25565`，不会自动避让；v0.6.0 起创建时自动从 25565 起选择空闲端口（避让已有实例配置端口与系统占用），启动前再检查端口，占用时给出可读错误（`SERVER_PORT_IN_USE`），可手动修改 `server.properties` 的 `server-port`（新实例创建时会尊重并避让手动修改的端口）。
+
+### 已知限制与注意事项（v0.6.0）
+
+- **进程托管范围**：服务端由启动器进程托管；关闭桌面端启动器时会先尝试优雅停止（最多 5s 后强制结束），不会作为独立守护进程/系统服务继续运行；CLI `server start` 为前台流式（Ctrl+C 优雅停止），不支持跨 CLI 进程的后台启动/停止；同一实例同时只允许一个运行进程。桌面端控制台只读（未做命令输入 UI，核心与 IPC 已有 `sendServerCommand`），未实现 RCON/自动重启。
+- **从配置导入服务端**：资源包一律不导入且暂不支持强制保留（服务端不使用客户端资源包）；`forceKeep` 仅对仅客户端模组生效；远程模组的强制保留不会写入 `allowIncompatible` 标记（仅本地条目写入）；失败模组不回滚已创建的服务端，失败原因通过 `failedMods` 返回。CurseForge 模组没有侧信息（按未知保留）。
+- **世界管理**：路径引用设计——扫描要求目录中存在 `level.dat`；只识别 Profile 的 `saves/*` 与服务端 `level-name` 主世界目录（不单独管理维度文件夹）；复制不预扫描大小（进度只有已复制字节数）；跨 MC 版本只复制不转换；复制到新位置后重新扫描会产生新的路径记录；`overwrite` 会永久删除目标世界文件夹；来源/目标游戏或服务端运行中时拒绝复制；删除记录不删文件。
+- 其余沿用（Forge/NeoForge 真实 GUI 启动待确认、Paper/Purpur 插件管理未实现、CurseForge 真 key 未联调、macOS/Linux 无实机验证、打包安装程序未做）。**本轮未 push 到 GitHub**（仅本地提交）。
+
+### 下一步建议（按优先级）
+
+1. 服务端控制台交互输入命令（UI 加输入框调用 `servers.sendCommand`）、停止超时提示与强制停止按钮；可选后台守护/跨 CLI `stop`（pid 文件 + 控制文件或本地 IPC）。
+2. 从配置导入服务端时支持选择是否保留资源包/更细的过滤预览、失败重试；以及在服务端页直接“导入世界…”快捷入口（目前世界导入在资源库页世界区域）。
+3. 世界管理增强：扫描大小/显示世界信息（level.dat NBT 解析版本/种子/游戏模式）、重命名记录、导入后自动登记新记录、世界备份/快照（复制前保护）、展示所在维度列表。
+4. 真实验证 Forge/NeoForge 客户端 GUI 启动；服务端模组远程添加的适用侧过滤；CurseForge 真 key；E2E 覆盖启动/停止服务端（可用 mock Java 脚本或临时最小服务端）与世界复制对话框完整流程。
+
+---
 
 ## v0.5.0 交接（2026-12-24：模组适用侧标注 + 从资源库导入模组/资源包）
 

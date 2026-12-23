@@ -81,6 +81,7 @@ function makeManager(overrides?: { buildDownload?: Partial<{ url: string; md5: s
     providers: fakeProviders,
     getDownloader: () => downloader,
     resolveUrls: (url) => [url],
+    isPortAvailable: async () => true,
   });
 }
 
@@ -167,5 +168,20 @@ describe('ServerManager', () => {
     const list = await manager.list();
     expect(list.map((s) => s.id).sort()).toEqual(['server-a', 'server-a-2']);
     await expect(manager.get('nope')).rejects.toMatchObject({ code: 'SERVER_NOT_FOUND' });
+  });
+
+  it('多个服务端实例自动分配空闲端口（25565 起自动避让已有实例）', async () => {
+    const manager = makeManager();
+    const first = await manager.create({ name: 'Port One', type: 'paper', minecraft: '1.21.11' });
+    const second = await manager.create({ name: 'Port Two', type: 'paper', minecraft: '1.21.11' });
+    expect(first.port).toBe(25565);
+    expect(second.port).toBe(25566);
+    expect(await fsp.readFile(first.propertiesPath, 'utf8')).toContain('server-port=25565');
+    expect(await fsp.readFile(second.propertiesPath, 'utf8')).toContain('server-port=25566');
+    // 手动修改 server.properties 的端口后，新实例会按当前配置避让（25565 仍被占用，25566 已空出）
+    const props = await fsp.readFile(second.propertiesPath, 'utf8');
+    await fsp.writeFile(second.propertiesPath, props.replace('server-port=25566', 'server-port=25567'), 'utf8');
+    const third = await manager.create({ name: 'Port Three', type: 'paper', minecraft: '1.21.11' });
+    expect(third.port).toBe(25566);
   });
 });

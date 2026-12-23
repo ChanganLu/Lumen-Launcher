@@ -241,6 +241,12 @@ try {
     await window.click('[data-testid="nav-servers"]');
     await window.waitForSelector('[data-testid="new-server-btn"]');
     await shot(window, 'servers-empty');
+    if (!(await window.$('[data-testid="import-profile-server-btn"]'))) throw new Error('缺少“从配置导入服务端”按钮');
+    await window.click('[data-testid="import-profile-server-btn"]');
+    await window.waitForSelector('[data-testid="import-profile-select"]');
+    await window.waitForTimeout(400);
+    await shot(window, 'import-profile-server-dialog');
+    await window.click('.modal-footer .btn:not(.btn-primary)');
     await window.click('[data-testid="new-server-btn"]');
     await window.waitForSelector('[data-testid="server-mc-select"]');
     await window.waitForFunction(() => {
@@ -255,6 +261,7 @@ try {
     await window.click('[data-testid="nav-library"]');
     await window.waitForSelector('[data-testid="rebuild-index-btn"]');
     if (!(await window.$('[data-testid="library-import-btn"]'))) throw new Error('资源库页缺少“导入本地文件到资源库”按钮');
+    if (!(await window.$('[data-testid="worlds-card"]'))) throw new Error('资源库页缺少世界管理区域');
     await window.click('[data-testid="rebuild-index-btn"]');
     await window.waitForTimeout(1200);
     await shot(window, 'library-empty');

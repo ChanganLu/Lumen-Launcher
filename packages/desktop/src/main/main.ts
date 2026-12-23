@@ -26,10 +26,11 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.6.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
+let activeContext: LauncherContext | null = null;
 let currentDataDir: string | null = null;
 const runningJobs = new Map<string, AbortController>();
 interface PendingLogin {
@@ -106,12 +107,14 @@ function createDesktopLogger(dataDir: string): Logger {
 }
 
 async function openContextFor(dataDir: string): Promise<LauncherContext> {
-  return LauncherContext.open({
+  const context = await LauncherContext.open({
     dataDir,
     platform: detectPlatform(),
     launcherVersion: APP_VERSION,
     logger: createDesktopLogger(dataDir),
   });
+  activeContext = context;
+  return context;
 }
 
 function requireContext(): Promise<LauncherContext> {
@@ -189,6 +192,12 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         throw new LauncherError('游戏正在运行中，无法切换数据目录', {
           code: 'DATA_DIR_BUSY',
           suggestion: '请先关闭正在运行的游戏，然后再切换数据目录。',
+        });
+      }
+      if (context.listRunningServers().length > 0) {
+        throw new LauncherError('有服务端正在运行中，无法切换数据目录', {
+          code: 'DATA_DIR_BUSY',
+          suggestion: '请先停止所有正在运行的服务端进程，然后再切换数据目录。',
         });
       }
       if (path.resolve(oldDir) === newDir) {
@@ -479,6 +488,59 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
       });
     }
+    case 'servers.start': {
+      const id = asString(params.id, 'id');
+      const memoryMb = typeof params.memoryMb === 'number' && Number.isFinite(params.memoryMb) ? params.memoryMb : undefined;
+      return context.startServer(id, {
+        memoryMb,
+        onLog: (line) => sendEvent({ type: 'server-log', serverId: id, line }),
+        onState: (info) => sendEvent({ type: 'server-state', serverId: id, info }),
+      });
+    }
+    case 'servers.stop': {
+      const id = asString(params.id, 'id');
+      const force = params.force === true;
+      const timeoutMs = typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) ? params.timeoutMs : undefined;
+      return context.stopServer(id, { force, timeoutMs });
+    }
+    case 'servers.status':
+      return context.getServerProcessStatus(asString(params.id, 'id'));
+    case 'servers.running':
+      return context.listRunningServers();
+    case 'servers.sendCommand': {
+      const id = asString(params.id, 'id');
+      return { sent: context.sendServerCommand(id, asString(params.command, 'command')) };
+    }
+    case 'servers.importProfile': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importProfileToServer(params.input as never, {
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'worlds.scan':
+      return context.scanWorlds();
+    case 'worlds.list':
+      return context.listWorlds();
+    case 'worlds.remove':
+      return context.removeWorld(asString(params.id, 'id'));
+    case 'worlds.importProfile': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importWorldToProfile(asString(params.worldId, 'worldId'), asString(params.profileId, 'profileId'), {
+        targetName: typeof params.targetName === 'string' ? params.targetName : undefined,
+        overwrite: params.overwrite === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'worlds.importServer': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importWorldToServer(asString(params.worldId, 'worldId'), asString(params.serverId, 'serverId'), {
+        overwrite: params.overwrite === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
     case 'library.stats':
       return context.libraryStats();
     case 'library.files': {
@@ -561,6 +623,26 @@ if (!gotLock) {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
+    }
+  });
+
+  let quittingAfterServerStop = false;
+  app.on('before-quit', (event) => {
+    const context = activeContext;
+    if (!context) return;
+    if (quittingAfterServerStop) return;
+    if (context.serverRunner.hasRunning()) {
+      event.preventDefault();
+      quittingAfterServerStop = true;
+      void context
+        .stopAllServers({ timeoutMs: 5000 })
+        .catch(() => undefined)
+        .finally(() => {
+          context.killServerProcesses();
+          app.quit();
+        });
+    } else {
+      context.killServerProcesses();
     }
   });
 

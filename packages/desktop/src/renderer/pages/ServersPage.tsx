@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { ImportInspection, JobProgress, Requirement, ServerBuildSummary, ServerDetails, ServerType } from '../../shared/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ImportInspection, ImportProfileToServerResult, JobProgress, Requirement, ServerBuildSummary, ServerDetails, ServerProcessInfo, ServerType } from '../../shared/api';
 import { call, formatBytes, formatTime, loaderTypeLabel, modSideLabel, modSideTone, newJobId, shortHash } from '../lib';
 import { Badge, ConfirmDialog, Modal, ProgressBar, Spinner, useToast } from '../ui';
 import { LocalImportDialog } from '../LocalImportDialog';
 import { LibraryPickerDialog } from '../LibraryPickerDialog';
+import { ImportProfileServerDialog } from './ImportProfileServerDialog';
+import type { ServerRuntime } from '../App';
 
 const SERVER_TYPE_INFO: { id: ServerType; label: string; buildLabel: string; supportsMods: boolean }[] = [
   { id: 'paper', label: 'Paper', buildLabel: '构建号', supportsMods: false },
@@ -38,7 +40,7 @@ function commandFor(server: ServerDetails): string {
   return `java -Xms512M -Xmx${mem}M -jar ${server.launch.jarFile} nogui`;
 }
 
-export function ServersPage({ progressMap }: { progressMap: Record<string, JobProgress> }) {
+export function ServersPage({ progressMap, serverRuntime }: { progressMap: Record<string, JobProgress>; serverRuntime: Record<string, ServerRuntime> }) {
   const toast = useToast();
   const [servers, setServers] = useState<ServerDetails[] | null>(null);
   const [showCreate, setShowCreate] = useState(false);
@@ -46,6 +48,10 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
   const [deleteTarget, setDeleteTarget] = useState<ServerDetails | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [expandedCmd, setExpandedCmd] = useState<string | null>(null);
+  const [showImportProfile, setShowImportProfile] = useState(false);
+  const [startBusy, setStartBusy] = useState<string | null>(null);
+  const [stopTarget, setStopTarget] = useState<ServerDetails | null>(null);
+  const [stopping, setStopping] = useState(false);
 
   const reload = useCallback(async () => {
     try {
@@ -78,6 +84,33 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
     }
   };
 
+  const startServer = async (server: ServerDetails) => {
+    setStartBusy(server.id);
+    try {
+      const info = await call<ServerProcessInfo>('servers.start', { id: server.id });
+      toast.success(`已启动服务端「${server.name}」（后台运行，PID ${info.pid ?? '?'}，端口 ${server.port}）`);
+    } catch (error) {
+      toast.error(error, '启动服务端失败');
+    } finally {
+      setStartBusy(null);
+    }
+  };
+
+  const confirmStop = async () => {
+    if (!stopTarget) return;
+    setStopping(true);
+    try {
+      const info = await call<ServerProcessInfo>('servers.stop', { id: stopTarget.id });
+      if (info.state === 'stopped') toast.success(`服务端「${stopTarget.name}」已停止`);
+      else toast.info(`已发送停止命令；当前状态：${info.state}`);
+      setStopTarget(null);
+    } catch (error) {
+      toast.error(error, '停止服务端失败');
+    } finally {
+      setStopping(false);
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -100,9 +133,14 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
           <h1>服务端</h1>
           <p className="page-sub">服务端实例保存在独立目录（servers/），与客户端实例（instances/）严格分离。下载后校验哈希，并生成 server.properties 与 eula.txt 模板。</p>
         </div>
-        <button className="btn btn-primary" onClick={() => setShowCreate(true)} data-testid="new-server-btn">
-          + 新建服务端
-        </button>
+        <div className="inline-row">
+          <button className="btn" onClick={() => setShowImportProfile(true)} data-testid="import-profile-server-btn" title="从已有游戏配置创建服务端：保留版本与加载器，过滤仅客户端模组/资源包，可强制保留部分模组">
+            从配置导入服务端…
+          </button>
+          <button className="btn btn-primary" onClick={() => setShowCreate(true)} data-testid="new-server-btn">
+            + 新建服务端
+          </button>
+        </div>
       </header>
 
       <div className="banner banner-info">
@@ -117,13 +155,16 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
         <div className="card">
           <div className="empty-state">
             <div className="empty-title">还没有服务端实例</div>
-            <div className="empty-hint">支持 Paper、Purpur、Fabric、Forge、NeoForge 与 Vanilla。点击“新建服务端”，选择类型与版本后将自动下载并校验对应服务端文件；Fabric/Forge/NeoForge 服务端还支持添加 Modrinth / CurseForge 模组与本地导入模组。</div>
+            <div className="empty-hint">支持 Paper、Purpur、Fabric、Forge、NeoForge 与 Vanilla。点击“新建服务端”，或“从配置导入服务端”保留已有游戏配置的版本/加载器并过滤客户端内容；Fabric/Forge/NeoForge 服务端支持添加模组、从资源库导入模组，并可在启动器内直接（后台）启动/停止。</div>
           </div>
         </div>
       ) : (
         <div className="server-grid">
           {servers.map((server) => {
             const info = typeInfo(server.type);
+            const runtime = serverRuntime[server.id];
+            const activeState = runtime?.state;
+            const active = activeState === 'starting' || activeState === 'running' || activeState === 'stopping';
             return (
               <div className="card server-card" key={server.id} data-testid={`server-card-${server.id}`}>
                 <div className="server-head">
@@ -135,7 +176,12 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
                     <Badge tone="blue">{SERVER_TYPE_LABELS[server.type] ?? server.type}</Badge>
                     <Badge>MC {server.minecraft}</Badge>
                     {server.loaderVersion ? <Badge>加载器 {server.loaderVersion}</Badge> : <Badge>构建 #{server.build}</Badge>}
+                    <Badge>端口 {server.port}</Badge>
                     {info.supportsMods ? <Badge tone="purple">模组 {server.mods.length}</Badge> : null}
+                    {activeState === 'starting' ? <Badge tone="blue">启动中</Badge> : null}
+                    {activeState === 'running' ? <Badge tone="green">运行中</Badge> : null}
+                    {activeState === 'stopping' ? <Badge tone="amber">停止中</Badge> : null}
+                    {activeState === 'failed' ? <Badge tone="red">启动失败</Badge> : null}
                     {server.eulaState === 'accepted' ? (
                       <Badge tone="green">EULA 已同意</Badge>
                     ) : server.eulaState === 'declined' ? (
@@ -169,11 +215,29 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
                     <span className="kv-label">目录</span> <span className="mono">{server.dir}</span>
                   </div>
                   <div>
+                    <span className="kv-label">监听</span> 端口 <b>{server.port}</b>（可在 <span className="mono">server.properties</span> 中修改；新建实例会自动避开已占用端口） · 主世界目录 <span className="mono">{server.levelName}</span>
+                  </div>
+                  <div>
                     <span className="kv-label">Java</span> 需要 Java {server.javaMajor ?? '（请参考对应版本要求）'}+ · 创建于 {formatTime(server.createdAt)}
                     {server.eulaAcceptedAt ? ` · 同意 EULA 于 ${formatTime(server.eulaAcceptedAt)}` : ''}
                   </div>
                 </div>
                 <div className="server-actions">
+                  {active ? (
+                    <button className="btn btn-small btn-danger" onClick={() => setStopTarget(server)} disabled={activeState === 'stopping'} data-testid={`stop-server-${server.id}`} title="向服务端控制台发送 stop 命令并等待退出；超时会强制结束">
+                      {activeState === 'stopping' ? '正在停止…' : '停止服务器…'}
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-small btn-primary"
+                      onClick={() => void startServer(server)}
+                      disabled={startBusy === server.id || server.eulaState !== 'accepted'}
+                      data-testid={`start-server-${server.id}`}
+                      title={server.eulaState !== 'accepted' ? '需先显式同意 Minecraft EULA 才能启动' : '由启动器在后台启动并托管进程，可在下方控制台查看日志并随时停止'}
+                    >
+                      {startBusy === server.id ? '正在启动…' : '启动服务器（后台）'}
+                    </button>
+                  )}
                   <button className="btn btn-small" onClick={() => void openDir(server)}>
                     打开目录
                   </button>
@@ -186,10 +250,14 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
                       同意 EULA…
                     </button>
                   ) : null}
-                  <button className="btn btn-small btn-ghost-danger" onClick={() => setDeleteTarget(server)} data-testid={`delete-server-${server.id}`}>
+                  <button className="btn btn-small btn-ghost-danger" onClick={() => setDeleteTarget(server)} disabled={active} data-testid={`delete-server-${server.id}`} title={active ? '服务端运行中，请先停止后再删除' : undefined}>
                     删除服务端…
                   </button>
                 </div>
+                {runtime?.state === 'failed' && runtime.info?.error ? (
+                  <div className="banner banner-warn" data-testid={`server-error-${server.id}`}>启动失败：{runtime.info.error}</div>
+                ) : null}
+                {runtime && (active || (runtime.logs?.length ?? 0) > 0) ? <ServerConsole serverId={server.id} runtime={runtime} active={active} /> : null}
                 {info.supportsMods ? <ServerModsPanel server={server} progressMap={progressMap} onReload={reload} /> : null}
               </div>
             );
@@ -219,6 +287,40 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
             toast.success(`已为用户「${server.name}」写入 eula=true`);
             await reload();
           }}
+        />
+      ) : null}
+
+      {showImportProfile ? (
+        <ImportProfileServerDialog
+          progressMap={progressMap}
+          onClose={() => setShowImportProfile(false)}
+          onImported={async (result: ImportProfileToServerResult) => {
+            setShowImportProfile(false);
+            const summary = `已从配置导入服务端「${result.server.name}」（${result.server.type} ${result.server.minecraft} · 端口 ${result.server.port}）：保留 ${result.importedMods.length} 个模组，过滤仅客户端模组 ${result.skippedClientMods.length} 个、资源包 ${result.skippedResourcepacks} 个${result.forcedKeptMods.length ? `，强制保留 ${result.forcedKeptMods.length} 个（启动时若不匹配会报错）` : ''}`;
+            toast.success(summary);
+            for (const failed of result.failedMods) {
+              toast.push({ kind: 'error', message: `模组「${failed.title}」未能导入服务端：${failed.message}`, suggestion: failed.suggestion });
+            }
+            await reload();
+          }}
+        />
+      ) : null}
+
+      {stopTarget ? (
+        <ConfirmDialog
+          title={`停止服务端：${stopTarget.name}`}
+          cancelLabel="取消"
+          confirmLabel="停止服务器"
+          danger
+          busy={stopping}
+          onCancel={() => setStopTarget(null)}
+          onConfirm={() => void confirmStop()}
+          message={
+            <div className="form-grid">
+              <div>将向服务端控制台发送 <code>stop</code> 命令并等待保存世界后退出（超时会强制结束进程）。</div>
+              <div className="muted small">停止后可再次启动；服务端数据保存在 <span className="mono">{stopTarget.dir}</span>。</div>
+            </div>
+          }
         />
       ) : null}
 
@@ -743,5 +845,28 @@ function EulaDialog({ server, onClose, onAccepted }: { server: ServerDetails; on
         </label>
       </div>
     </Modal>
+  );
+}
+
+function ServerConsole({ serverId, runtime, active }: { serverId: string; runtime: ServerRuntime; active: boolean }) {
+  const boxRef = useRef<HTMLPreElement | null>(null);
+  const logs = runtime.logs ?? [];
+  useEffect(() => {
+    const el = boxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logs.length]);
+  const stateLabel = runtime.state === 'running' ? '运行中' : runtime.state === 'starting' ? '启动中' : runtime.state === 'stopping' ? '停止中' : runtime.state === 'failed' ? '启动失败' : '已停止';
+  return (
+    <details className="server-console" open={active} data-testid={`server-console-${serverId}`}>
+      <summary>
+        服务端控制台 · {stateLabel}
+        {runtime.info?.pid ? ` · PID ${runtime.info.pid}` : ''}
+        {runtime.info?.port ? ` · 端口 ${runtime.info.port}` : ''}
+        {runtime.info?.logFile ? ` · 日志文件 ${runtime.info.logFile}` : ''}
+      </summary>
+      <pre className="server-log-box" ref={boxRef}>
+        {logs.length > 0 ? logs.join('\n') : '（等待服务端输出…）'}
+      </pre>
+    </details>
   );
 }

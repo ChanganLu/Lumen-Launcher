@@ -3,6 +3,7 @@ import type { ImportInspection, ImportKind, JobProgress, RebuildResultDTO } from
 import type { LibraryStats } from '@lumen/core';
 import { call, formatBytes, formatTime, modSideLabel, modSideTone, newJobId, shortHash } from '../lib';
 import { Badge, ProgressBar, Spinner, useToast } from '../ui';
+import { WorldsSection } from './WorldsSection';
 
 const KIND_LABELS: Record<string, string> = {
   client: '游戏本体',
@@ -261,6 +262,7 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
           </>
         )}
       </div>
+      <WorldsSection progressMap={progressMap} />
     </div>
   );
 }

@@ -20,6 +20,7 @@ import {
   type Requirement,
 } from '../profile/schema';
 import type { ServerBuildSummary, ServerProviders, ServerType } from './providers';
+import { allocateServerPort, parseServerPort, parseServerProperty, probePortAvailable, setServerPort } from './ports';
 
 export interface ServerJarInfo {
   filename: string;
@@ -68,6 +69,10 @@ export interface ServerDetails extends ServerInstance {
   eulaPath: string;
   modsDir: string;
   eulaState: EulaState;
+  /** 从 server.properties 解析的监听端口（缺失时 25565） */
+  port: number;
+  /** 从 server.properties 解析的主世界目录名（缺失时 world） */
+  levelName: string;
 }
 
 export interface ServerHooks {
@@ -96,6 +101,8 @@ export interface ServerManagerOptions {
   forge?: ForgeService;
   neoforge?: NeoForgeService;
   mojang?: MojangService;
+  /** 端口可用性探测（创建时自动分配端口用；测试可注入） */
+  isPortAvailable?: (port: number) => Promise<boolean>;
   logger?: Logger;
 }
 
@@ -170,6 +177,7 @@ export class ServerManager {
   private readonly forge?: ForgeService;
   private readonly neoforge?: NeoForgeService;
   private readonly mojang?: MojangService;
+  private readonly isPortAvailable: (port: number) => Promise<boolean>;
   private readonly logger: Logger;
 
   constructor(options: ServerManagerOptions) {
@@ -184,6 +192,7 @@ export class ServerManager {
     this.forge = options.forge;
     this.neoforge = options.neoforge;
     this.mojang = options.mojang;
+    this.isPortAvailable = options.isPortAvailable ?? probePortAvailable;
     this.logger = options.logger ?? silentLogger;
   }
 
@@ -289,20 +298,29 @@ export class ServerManager {
   private async toDetails(instance: ServerInstance): Promise<ServerDetails> {
     const dir = this.serverDir(instance.id);
     const eulaPath = path.join(dir, 'eula.txt');
+    const propertiesPath = path.join(dir, 'server.properties');
     let eulaContent: string | null = null;
     try {
       eulaContent = await fsp.readFile(eulaPath, 'utf8');
     } catch {
       eulaContent = null;
     }
+    let propertiesContent: string | null = null;
+    try {
+      propertiesContent = await fsp.readFile(propertiesPath, 'utf8');
+    } catch {
+      propertiesContent = null;
+    }
     return {
       ...instance,
       dir,
       jarPath: instance.launch.kind === 'jar' && instance.launch.jarFile ? path.join(dir, instance.launch.jarFile) : undefined,
-      propertiesPath: path.join(dir, 'server.properties'),
+      propertiesPath,
       eulaPath,
       modsDir: path.join(dir, 'mods'),
       eulaState: parseEulaState(eulaContent),
+      port: parseServerPort(propertiesContent),
+      levelName: parseServerProperty(propertiesContent, 'level-name', 'world'),
     };
   }
 
@@ -349,6 +367,11 @@ export class ServerManager {
     if (!minecraft) {
       throw new LauncherError('必须指定 Minecraft 版本', { code: 'SERVER_INVALID', suggestion: '请选择要创建服务端的 Minecraft 版本。' });
     }
+    // 自动避让端口：从 25565 起选第一个未被已有服务端实例占用且系统空闲的端口
+    const existingServers = await this.list().catch(() => [] as ServerDetails[]);
+    const usedPorts = new Set(existingServers.map((s) => s.port));
+    const allocatedPort = await allocateServerPort(usedPorts, this.isPortAvailable);
+    hooks?.onProgress?.({ jobId: hooks.jobId, phase: 'server', label: `已分配服务端端口 ${allocatedPort}（自动避让已占用端口）…`, done: 0, total: 1 });
     const id = await this.allocateId(name);
     const dir = this.serverDir(id);
     await fsp.mkdir(dir, { recursive: true });
@@ -359,7 +382,7 @@ export class ServerManager {
       try {
         await fsp.access(propertiesPath);
       } catch {
-        await fsp.writeFile(propertiesPath, SERVER_PROPERTIES_TEMPLATE, 'utf8');
+        await fsp.writeFile(propertiesPath, setServerPort(SERVER_PROPERTIES_TEMPLATE, allocatedPort), 'utf8');
       }
       await fsp.writeFile(eulaPath, EULA_TEMPLATE, 'utf8');
       const instance: ServerInstance = {
@@ -386,7 +409,7 @@ export class ServerManager {
       hooks?.onProgress?.({
         jobId: hooks.jobId,
         phase: 'done',
-        label: `服务端「${name}」已创建：${label}，已生成 server.properties 与 eula.txt 模板（未同意 EULA）`,
+        label: `服务端「${name}」已创建：${label}，端口 ${allocatedPort}，已生成 server.properties 与 eula.txt 模板（未同意 EULA）`,
         done: 1,
         total: 1,
       });

@@ -1,5 +1,70 @@
 # CHANGELOG
 
+## [0.6.0] - 2026-12-24
+
+### 服务端进程管理（在启动器内直接/后台启动与停止）
+
+- **核心 `ServerRunner`**（`packages/core/src/server/serverRunner.ts`）：
+  - `startServer(id, {memoryMb})`：校验 EULA 已显式同意（未同意抛 `EULA_CONFIRMATION_REQUIRED`）、端口空闲（`SERVER_PORT_IN_USE`，给出修改 `server.properties` 或关闭占用程序的建议）、启动文件存在（`SERVER_FILES_MISSING`），通过 `JavaService.ensureJava` 选择/准备对应 Java，然后在服务端目录下以子进程（`nogui`，`windowsHide`）后台启动。jar 型（Vanilla/Paper/Purpur/Fabric）使用 `-jar <jar> nogui`；Forge/NeoForge 使用 `@user_jvm_args.txt @libraries/.../win_args.txt|unix_args.txt nogui`（`-Xms/-Xmx` 由启动器传入，可用 `memoryMb` 覆盖）。
+  - 实时收集 stdout/stderr（去除 ANSI 颜色），保留最近 300 行到进程状态、同时写入 `<serverDir>/logs/lumen-server-<时间戳>.log`；识别 `Done (...)` 行把状态从 `starting` 切到 `running`；就绪前异常退出标记 `failed` 并保留可读错误与退出码；检测 `FAILED TO BIND TO PORT`。
+  - `stopServer(id, {timeoutMs, force})`：默认向控制台 stdin 写入 `stop` 命令优雅停止，等待退出（默认 20s），超时后强制结束；`force:true` 直接结束进程。`sendServerCommand`、`status`、`listRunningServers`、`waitForServerExit`、`stopAllServers`、`killServerProcesses` 同步提供。
+  - 桌面端通过 `lumen:event` 推送新的 `server-log` / `server-state` 事件（`shared/api.ts`），刷新/切换页面后仍可从 `servers.running` 恢复运行中状态与最近日志；应用退出（`before-quit`）时会先尝试优雅停止所有运行中的服务端（5s 超时后强制结束），避免遗留孤儿进程。数据目录切换在存在运行中服务端时被拒绝（`DATA_DIR_BUSY`）；运行中的服务端不可被删除（`SERVER_RUNNING`）。
+- **桌面端 UI**（`ServersPage.tsx`）：
+  - 每个服务端卡片新增 **启动服务器（后台）** 按钮（需先同意 EULA；否则禁用并提示）、**停止服务器…** 按钮（二次确认，说明发送 `stop` 命令与超时强杀）、状态徽标（启动中/运行中/停止中/启动失败）、失败原因横幅、端口徽标与监听信息（端口 / level-name）、可折叠的**服务端控制台**（状态、PID、端口、日志文件路径、最近输出自动滚动到底部）。运行中禁用删除按钮。
+  - 新增 IPC：`servers.start`、`servers.stop`、`servers.status`、`servers.running`、`servers.sendCommand`。
+- **CLI**：`lumen server start <id> [--memory MB]` 前台流式输出服务端日志，识别就绪/失败状态，`Ctrl+C` 发送 `stop` 优雅停止；退出码反映失败状态。
+
+### 服务端端口分配与自动避让（回答原问题）
+
+- **之前的行为**：创建任何服务端都写死 `server-port=25565`（`SERVER_PROPERTIES_TEMPLATE`），多个实例不会自动避让，需要手工修改各自的 `server.properties`。
+- **本轮实现**（`packages/core/src/server/ports.ts` + `ServerManager`）：
+  - 创建服务端时从 **25565** 起，自动选择第一个「未被已有服务端实例的 `server.properties` 占用，且系统 0.0.0.0 上可绑定」的端口（`allocateServerPort`），写入该实例的 `server.properties`（`setServerPort`），创建进度会提示“已分配服务端端口 N（自动避让已占用端口）”；因此由启动器创建的多个实例默认依次为 25565、25566、25567…，手动改过端口的实例也会被尊重并避让。
+  - `ServerDetails` 新增 `port`（从 `server.properties` 解析，缺失/非法回退 25565）与 `levelName`（`level-name`，缺失回退 `world`）。
+  - 每次启动前再次探测端口；若被外部程序或手动改成相同端口的另一个实例占用，拒绝启动并报 `SERVER_PORT_IN_USE`（提示端口号、修改 `server.properties` 的 `server-port` 或关闭占用程序）。端口探测可通过 `ServerManagerOptions.isPortAvailable` 注入（单测使用）。
+
+### 从游戏配置导入服务端（保留版本/加载器，过滤客户端内容，可强制保留）
+
+- **核心 `LauncherContext.importProfileToServer({profileId, name?, forceKeep?})`**：
+  - 保留 Profile 的 Minecraft 版本、加载器类型（vanilla/fabric/forge/neoforge → 对应服务端类型）与加载器版本（`locked.loader.version ?? loader.version`）；创建服务端实例（同样自动分配空闲端口、生成 `server.properties` 与 `eula=false` 模板，EULA 仍需显式确认）。
+  - 遍历 Profile 声明的模组（`profile.mods`，不含锁文件中自动依赖）：按 `local.side → 锁文件 LockedModFile.side（Modrinth）→ 读取资源库本地文件元数据` 判定适用侧；**仅客户端模组默认过滤**（记入 `skippedClientMods`），仅服务端/双端/未知模组保留并调用 `addServerMod` 导入（自动解析匹配服务端 MC/加载器版本与必需依赖）。**资源包全部跳过**（服务端不加载客户端资源包，记入 `skippedResourcepacks`）。
+  - `forceKeep`（匹配 project / projectId / `source:project` / title / 本地 modId）：强制保留指定的仅客户端模组；本地条目会记录 `allowIncompatible: true` 与原因“仅客户端模组（导入服务端时由用户强制保留）”，启动时若不匹配由服务端/加载器报错。返回 `{server, importedMods, forcedKeptMods, skippedClientMods, skippedResourcepacks, failedMods}`；某个模组解析/导入失败不会中断整体流程，失败原因收集到 `failedMods`。
+  - 新增 IPC `servers.importProfile`。
+- **桌面端 UI**：服务端页新增“**从配置导入服务端…**”按钮与对话框（`ImportProfileServerDialog.tsx`）：选择来源配置（显示 MC 版本与加载器/版本）、可编辑新服务端名称、列出每个模组的适用侧徽标及处理方式（服务端/双端/未知保留；仅客户端默认过滤并提供“强制保留”复选框）；提示资源包不导入；创建/安装进度条；完成后 toast 汇总（保留/过滤/强制保留/资源包数量）并逐条提示失败的模组。
+- **CLI**：`lumen server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]...`，输出保留/强制保留/过滤清单与失败模组警告。
+
+### 资源库世界管理（只扫描记录路径，目标发起复制）
+
+- **核心**（`packages/core/src/library/worlds.ts` + `context.ts`）：
+  - 世界引用索引保存在 `<资源库根目录>/worlds.json`（随资源库目录移动；不保存/不复制世界文件）。`WorldRecord` 记录 `id`（`w_<sha1(来源+相对路径)前12位>`）、名称、`sourceKind: profile | server`、`sourceId`、相对路径（配置为 `saves/<文件夹>`，服务端为 `level-name` 目录）、`folderName`、MC 版本、加载器、`scannedAt`、`lastPath`（仅展示/排查，实际按来源动态解析）。
+  - `scanWorlds()`：**只扫描并记录路径**——遍历全部 Profile 实例的 `saves/*`（含自定义实例目录）与已安装服务端的主世界目录（`level-name`），仅检查是否存在 `level.dat`，不读取/哈希/复制世界文件，不计算大小；重复扫描更新记录（`added/updated/scanned`）。来源被删除或目录缺失时记录保留但标为不可用。
+  - `listWorlds()`：动态解析每个记录的当前路径（Profile 实例目录 / 服务端目录）并标注 `available`、`sourceLabel`；`removeWorld(id)` 只移除记录，不删除任何世界文件。
+  - `importWorldToProfile(worldId, profileId, {targetName?, overwrite?})`：由目标配置发起复制到 `<实例目录>/saves/<名称>`（默认世界名，可改名；`copyDirectory` 递归复制并提供进度，返回文件数与字节数）。目标已存在默认拒绝（`WORLD_TARGET_EXISTS`，建议改名或显式 `overwrite`，覆盖会先删除目标世界文件夹，不可撤销）；来源与目标相同拒绝（`WORLD_SAME_LOCATION`）；来源不可用/缺 `level.dat` 报 `WORLD_SOURCE_MISSING`；来源配置游戏运行中或来源/目标服务端运行中拒绝对应操作（`GAME_RUNNING` / `SERVER_RUNNING`）。
+  - `importWorldToServer(worldId, serverId, {overwrite?})`：复制到服务端 `<serverDir>/<level-name>`；安全校验与覆盖语义同上；目标服务端或来源服务端/配置运行中时拒绝，避免复制写入中的存档。
+  - 新增 IPC：`worlds.scan`、`worlds.list`、`worlds.remove`、`worlds.importProfile`、`worlds.importServer`。
+- **桌面端 UI**：资源库页新增“**世界（路径引用）**”区域（`WorldsSection.tsx`）：说明只记录路径；**扫描配置与服务端世界** 按钮；世界表格（名称/ID/MC/加载器、来源配置或服务端、可用状态、当前解析路径、操作）；每行提供“导入到配置…”、“导入到服务端…”、“移除记录”；导入弹窗可选择目标配置/服务端（配置可改目标文件夹名）、勾选“若目标已存在则覆盖（不可撤销）”、显示复制进度条，完成后提示目标路径与文件数/大小。
+- **CLI**：`world scan`、`world list`、`world remove <id>`、`world import-profile <世界ID> <profileId> [--name <文件夹名>] [--overwrite]`、`world import-server <世界ID> <serverId> [--overwrite]`（支持世界 ID 唯一前缀）。
+- 版本号升至 **0.6.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent）。
+
+### 验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**15 个测试文件 / 148 个测试全部通过**。新增：
+  - `packages/core/test/server-process.test.ts`（7 个）：端口解析/写入/自动分配；`ServerRunner` EULA 与端口占用拒绝；mock 子进程启动（参数 `-Xmx`/`-jar`/`nogui`、cwd）、识别 `Done` 切换运行中、状态/日志回调与日志文件、重复启动拒绝、`stop` 写入 stdin `stop\n` 并优雅停止、就绪前异常退出记录 `failed` 与日志；`importProfileToServer` 保留版本/加载器、过滤仅客户端模组与资源包、按标题强制保留并写入 `allowIncompatible`/原因。
+  - `packages/core/test/worlds.test.ts`（3 个）：扫描 Profile 与服务器世界只写 `library/worlds.json` 不复制 level.dat、重复扫描更新计数；Profile→Profile 复制、目标已存在拒绝、改名、`overwrite` 覆盖、同位置拒绝；Server↔Profile 双向复制、服务端目标覆盖、移除记录不删文件、来源缺失显示不可用与 `WORLD_SOURCE_MISSING`。
+  - `server.test.ts` 更新 makeManager 注入端口探测并新增“多个服务端实例自动分配 25565/25566 并避让手动修改端口”测试。原 137 个测试全部保持通过。
+- `pnpm build`（CLI + 桌面端）通过；桌面端 `pnpm e2e`（全新临时数据目录）通过，新增步骤：服务端页打开“从配置导入服务端”对话框并截图 `smoke-16-import-profile-server-dialog.png`；资源库页检查世界管理区域存在。
+- **真实 CLI / 进程验证（`.dev-data`，未触碰真实用户数据目录）**：
+  - `server import-profile fabric-26-4-1 --name "Imported Fabric Server"`：真实运行 Fabric 安装器创建 26.4.1 服务端（Fabric 0.20.1，自动分配端口 25565），保留双端模组 `Demo Both Sides`，自动过滤仅客户端 `sodium` 与 `Demo Client Only`（输出过滤清单）。随后 `server accept-eula … --yes`，并用真实 `LauncherContext.startServer` 以 Java 25 启动该服务端：日志出现 `Starting Minecraft server on *:25565`、`Done (2.385s)! For help, type "help"`（状态 running）；调用 `stopServer` 后日志停止并优雅退出（`exitCode 0`，状态 stopped）。验证完成后已删除该测试服务端并清理测试 Profile 中的本地测试模组。
+  - `world scan`：扫描到该服务端主世界 `world` 并只写入 `library/worlds.json`（路径引用）；`world import-profile <id> forge-1-21-test --name ImportedServerWorld` 由目标配置发起复制（26 个文件，2.1 MB，含 level.dat/region 等）；再次导入无 `--overwrite` 报 `WORLD_TARGET_EXISTS` 与可读建议，带 `--overwrite` 成功覆盖；`world remove` 只移除记录不删除世界文件。验证后已删除临时世界副本、移除世界记录并清理测试服务端。
+- `.dev-data` 中保留的测试 Profile（`fabric-26-4-1` 仅 sodium、`forge-1-21-test`、`neo-26-test-2` 等）与资源库测试对象均为 gitignored 开发数据。
+
+### 已知限制（0.6.0）
+
+- 服务端由**启动器进程托管**：桌面端关闭启动器时会先尝试优雅停止（最多 5s 后强制结束），不会作为系统服务/守护进程继续运行；CLI `server start` 为前台流式运行（Ctrl+C 优雅停止），没有跨进程的后台 `server stop` 命令；同一实例同一时间只运行一个进程。
+- 桌面端控制台只读（可查看最近输出与日志文件），暂未提供向控制台输入命令的 UI（核心已有 `sendServerCommand`/IPC `servers.sendCommand`）；未实现 RCON、自动重启、崩溃看门狗。
+- 从配置导入服务端时：所有资源包一律跳过（服务端不使用客户端资源包，暂不支持强制保留资源包）；强制保留的远程模组（Modrinth/CurseForge）不会写入 `allowIncompatible` 标记（仅本地条目写入；是否报错仍由服务端/加载器决定）；`forceKeep` 只对仅客户端模组生效（其余默认保留）；某个模组失败不会回滚已创建的服务端，失败项在结果中列出。
+- 世界管理只记录路径引用：`saves` 下需要存在 `level.dat` 才会被扫描到；主世界/服务端世界只识别 `level-name` 目录（不单独管理 nether/end 等维度目录）；导入是整目录复制（不读取/统计总大小，因此进度只有已复制字节数）；跨 Minecraft 版本复制不做版本转换（由游戏自行升级或拒绝）；同一世界复制到多个位置后重新扫描会出现多条路径记录；`overwrite` 会先永久删除目标世界文件夹；来源/目标配置或服务端运行中时拒绝复制。
+- 其余沿用：Forge/NeoForge 真实 GUI 启动待确认、Paper/Purpur 插件管理未实现、CurseForge 真 key 未联调、macOS/Linux 无实机验证、打包安装程序未做。
+
 ## [0.5.0] - 2026-12-24
 
 ### 模组适用侧标注（仅客户端 / 仅服务端 / 双端 / 未知）

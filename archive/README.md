@@ -10,3 +10,7 @@
 ## v0.5.0（2026-12-24）
 
 - 本次大版本启动时工作区根目录仍没有需要归档的已跟踪临时文件/脚本；本轮真实验证使用的测试模组（`client-only.jar`、`server-only.jar`、`both-sides.jar`）、测试资源包（`demo-rp-ok.zip`）、临时 Fabric 服务端 `lib-test-server` 与资源库测试对象均位于 gitignored `.dev-data/`（服务端实例已在验证后删除，测试对象保留在本地资源库中供参考），未纳入仓库。
+
+## v0.6.0（2026-12-24）
+
+- 本次大版本启动时工作区根目录没有需要归档的已跟踪临时文件/脚本；本轮真实验证创建的临时 Fabric 服务端 `imported-fabric-server`、其生成的主世界与复制到测试 Profile 的世界副本（`ImportedServerWorld`）均已在验证后清理，资源库世界记录已移除；临时 vitest 冒烟测试文件已删除。所有探测产物仍位于 gitignored `.dev-data/`。

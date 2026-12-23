@@ -6,6 +6,11 @@ import type {
   CreateProfileInput,
   EffectiveStrategy,
   FabricLoaderEntry,
+  ImportProfileToServerResult,
+  ServerProcessInfo,
+  WorldImportResult,
+  WorldScanResult,
+  WorldView,
   JobProgress,
   JavaProbe,
   LaunchState,
@@ -110,7 +115,9 @@ export interface SwitchLibraryDirResultDTO {
 export type LumenEvent =
   | { type: 'progress'; jobId?: string; progress: JobProgress }
   | { type: 'launch-log'; profileId: string; line: string }
-  | { type: 'launch-state'; profileId: string; state: LaunchState; info?: LaunchStateInfo };
+  | { type: 'launch-state'; profileId: string; state: LaunchState; info?: LaunchStateInfo }
+  | { type: 'server-log'; serverId: string; line: string }
+  | { type: 'server-state'; serverId: string; info: ServerProcessInfo };
 
 export type ApiResult<T> = { ok: true; result: T } | { ok: false; error: UserFacingError };
 
@@ -143,6 +150,11 @@ export type {
   FabricLoaderEntry,
   ImportInspection,
   ImportKind,
+  ImportProfileToServerResult,
+  ServerProcessInfo,
+  WorldImportResult,
+  WorldScanResult,
+  WorldView,
   JavaProbe,
   JobProgress,
   LauncherConfig,

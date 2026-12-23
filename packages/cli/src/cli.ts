@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -90,6 +90,17 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       删除服务端实例目录（包括世界存档、配置与已安装文件；不会删除资源库中的共享对象）
   server accept-eula <id> --yes
       显式同意 Minecraft EULA 并写入 eula=true（必须携带 --yes 表示你已阅读并同意）
+  server start <id> [--memory MB]
+      在启动器管理的子进程中启动服务端（自动校验 EULA/端口/文件/Java），当前终端流式显示日志，Ctrl+C 优雅发送 stop 停止
+  server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]...
+      从游戏配置创建服务端：保留 MC 版本与加载器/加载器版本，自动过滤仅客户端模组与资源包，
+      --force-keep 可强制保留指定的仅客户端模组（启动时若不匹配由服务端/加载器报错）
+  world scan
+  world list
+  world import-profile <世界ID> <profileId> [--name <目标文件夹名>] [--overwrite]
+  world import-server <世界ID> <serverId> [--overwrite]
+  world remove <世界ID>
+      世界由资源库管理但只记录路径引用（不复制世界文件）；导入时由目标配置/服务端发起复制，--overwrite 会先删除已存在的目标世界
 `;
 
 class CliError extends Error {}
@@ -933,7 +944,7 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     for (const s of list) {
       const ver = s.loaderVersion ?? `#${s.build}`;
       const mods = s.lockedMods.length > 0 ? ` · 模组 ${s.mods.length}（已安装 ${s.lockedMods.length}）` : '';
-      console.log(`${s.id.padEnd(20)} ${s.name} · ${s.type} ${s.minecraft} ${ver}${mods} · EULA: ${s.eulaState} · ${s.dir}`);
+      console.log(`${s.id.padEnd(20)} ${s.name} · ${s.type} ${s.minecraft} ${ver} · 端口 ${s.port}${mods} · EULA: ${s.eulaState} · ${s.dir}`);
     }
     return;
   }
@@ -1083,6 +1094,70 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === 'start') {
+    const args = parseArgs(rest);
+    const id = args.positional[0];
+    if (!id) throw new CliError('用法：server start <id> [--memory MB]');
+    const memoryMb = intOpt(args, 'memory');
+    let stopping = false;
+    const onSigint = () => {
+      if (stopping) return;
+      stopping = true;
+      console.log('\n[server] 正在停止服务端（发送 stop 命令并等待退出）…');
+      void ctx.stopServer(id, { timeoutMs: 20_000 }).catch((error) => console.error(`[server] 停止失败：${errorMessage(error)}`));
+    };
+    process.once('SIGINT', onSigint);
+    try {
+      const info = await ctx.startServer(id, {
+        memoryMb,
+        onLog: (line) => console.log(line),
+        onState: (state) => {
+          if (state.state === 'running') console.log(`[server] 服务端已就绪（端口 ${state.port ?? '?'}，PID ${state.pid ?? '?'}）。按 Ctrl+C 优雅停止。`);
+          else if (state.state === 'failed') console.log(`[server] 启动失败：${state.error ?? '未知错误'}`);
+          else if (state.state === 'stopping') console.log('[server] 正在停止服务端…');
+        },
+      });
+      console.log(`[server] 已启动服务端「${id}」（PID ${info.pid ?? '?'}，端口 ${info.port ?? '?'}）。日志同时写入：${info.logFile ?? '（未写入文件）'}`);
+      const finalInfo = await ctx.waitForServerExit(id);
+      if (finalInfo.state === 'failed') {
+        console.log(`[server] 服务端异常退出：${finalInfo.error ?? `退出码 ${finalInfo.exitCode ?? '未知'}`}`);
+        process.exitCode = 1;
+      } else {
+        console.log(`[server] 服务端已停止（退出码 ${finalInfo.exitCode ?? 0}）。`);
+      }
+    } finally {
+      process.removeListener('SIGINT', onSigint);
+    }
+    return;
+  }
+  if (sub === 'import-profile') {
+    const args = parseArgs(rest, { multi: ['force-keep'] });
+    const profileId = args.positional[0];
+    if (!profileId) throw new CliError('用法：server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]...');
+    const rawForce = args.opts['force-keep'];
+    const forceKeep = Array.isArray(rawForce) ? rawForce : [];
+    try {
+      const result = await ctx.importProfileToServer(
+        { profileId, name: str(args, 'name'), forceKeep },
+        { onProgress: (p) => printer.update(p) },
+      );
+      printer.finish();
+      console.log(`已从配置「${profileId}」导入服务端「${result.server.name}」（${result.server.id}）`);
+      console.log(`  类型：${result.server.type} · MC ${result.server.minecraft} · 加载器 ${result.server.loaderVersion ?? '无'} · 端口 ${result.server.port}`);
+      console.log(`  保留模组（${result.importedMods.length}）：${result.importedMods.join('、') || '（无）'}`);
+      if (result.forcedKeptMods.length > 0) console.log(`  强制保留的仅客户端模组（${result.forcedKeptMods.length}）：${result.forcedKeptMods.join('、')}（启动时若不匹配将报错）`);
+      console.log(`  过滤仅客户端模组（${result.skippedClientMods.length}）：${result.skippedClientMods.map((m) => m.title).join('、') || '（无）'}`);
+      console.log(`  过滤资源包（${result.skippedResourcepacks} 个：服务端不加载客户端资源包）`);
+      for (const failed of result.failedMods) {
+        console.log(`  警告：模组「${failed.title}」未能导入：${failed.message}${failed.suggestion ? `（建议：${failed.suggestion}）` : ''}`);
+      }
+      console.log(`  EULA 状态：${result.server.eulaState === 'accepted' ? '已同意' : '未同意（eula=false）'}；启动前需显式同意 EULA，可使用 lumen server accept-eula ${result.server.id} --yes`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
   if (sub === 'accept-eula') {
     const args = parseArgs(rest, { booleans: ['yes'] });
     const id = args.positional[0];
@@ -1099,6 +1174,83 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     return;
   }
   throw new CliError(`未知的 server 子命令：${sub ?? ''}`);
+}
+
+function printWorldList(worlds: Awaited<ReturnType<LauncherContext['listWorlds']>>): void {
+  if (worlds.length === 0) {
+    console.log('（资源库中还没有世界记录；运行 lumen world scan 扫描配置实例与服务端的世界）');
+    return;
+  }
+  console.log(`资源库世界记录（${worlds.length} 个；仅记录路径引用，不复制世界文件）：`);
+  for (const w of worlds) {
+    const kind = w.sourceKind === 'profile' ? '配置' : '服务端';
+    const status = w.available ? '' : ' [不可用/缺少 level.dat]';
+    console.log(`  ${w.id}  ${w.name} · ${kind} ${w.sourceLabel} · MC ${w.mcVersion ?? '—'}${status}`);
+    console.log(`      路径：${w.resolvedPath ?? w.lastPath ?? '（来源已不存在）'}`);
+  }
+}
+
+async function cmdWorld(ctx: LauncherContext, argv: string[]): Promise<void> {
+  const sub = argv[0] ?? 'list';
+  const rest = argv.slice(1);
+  const printer = new ProgressPrinter();
+  if (sub === 'scan') {
+    const result = await ctx.scanWorlds();
+    console.log(`已扫描世界目录：发现 ${result.scanned} 个世界（新增记录 ${result.added}，更新 ${result.updated}）。只记录路径引用，未复制世界文件。`);
+    printWorldList(result.worlds);
+    return;
+  }
+  if (sub === 'list') {
+    printWorldList(await ctx.listWorlds());
+    return;
+  }
+  if (sub === 'remove') {
+    const id = rest[0];
+    if (!id) throw new CliError('用法：world remove <世界ID>');
+    const result = await ctx.removeWorld(id);
+    console.log(`已移除世界记录「${result.removed.name}」（${result.removed.id}）；世界文件未被删除。`);
+    return;
+  }
+  if (sub === 'import-profile') {
+    const args = parseArgs(rest, { booleans: ['overwrite'] });
+    const worldId = args.positional[0];
+    const profileId = args.positional[1];
+    if (!worldId || !profileId) throw new CliError('用法：world import-profile <世界ID> <profileId> [--name <目标文件夹名>] [--overwrite]');
+    try {
+      const result = await ctx.importWorldToProfile(worldId, profileId, {
+        targetName: str(args, 'name'),
+        overwrite: bool(args, 'overwrite'),
+        onProgress: (p) => printer.update(p),
+      });
+      printer.finish();
+      console.log(`已复制世界「${result.worldName}」到配置 ${profileId}：${result.targetPath}`);
+      console.log(`  文件 ${result.files} 个，${(result.bytes / 1048576).toFixed(1)} MB（资源库只记录路径，世界文件由目标配置发起复制）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'import-server') {
+    const args = parseArgs(rest, { booleans: ['overwrite'] });
+    const worldId = args.positional[0];
+    const serverId = args.positional[1];
+    if (!worldId || !serverId) throw new CliError('用法：world import-server <世界ID> <serverId> [--overwrite]');
+    try {
+      const result = await ctx.importWorldToServer(worldId, serverId, {
+        overwrite: bool(args, 'overwrite'),
+        onProgress: (p) => printer.update(p),
+      });
+      printer.finish();
+      console.log(`已复制世界「${result.worldName}」到服务端 ${serverId}：${result.targetPath}`);
+      console.log(`  文件 ${result.files} 个，${(result.bytes / 1048576).toFixed(1)} MB`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  throw new CliError(`未知的 world 子命令：${sub}`);
 }
 
 async function main(): Promise<number> {
@@ -1173,6 +1325,9 @@ async function main(): Promise<number> {
       break;
     case 'server':
       await cmdServer(ctx, rest);
+      break;
+    case 'world':
+      await cmdWorld(ctx, rest);
       break;
     case 'info':
       console.log(`Lumen Launcher CLI ${VERSION}`);

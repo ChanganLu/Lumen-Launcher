@@ -2123,3 +2123,46 @@ summary:focus-visible {
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* 服务端控制台 / 从配置导入 / 世界 */
+.server-console {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.02));
+}
+.server-console > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-2);
+  user-select: none;
+}
+.server-log-box {
+  margin: 8px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0c0e13;
+  color: #d8dee9;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.import-profile-mods {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.import-profile-mods-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.world-path {
+  word-break: break-all;
+  line-height: 1.45;
+}

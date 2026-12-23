@@ -180,3 +180,33 @@
 
 - **经验**：资源库页面与选择器需要同时展示“对象名”（可能是标题）与 `modId @ version`/适用侧徽标；侧徽标颜色约定：仅客户端=blue、仅服务端=purple、双端=green、未知=default，与 `modSideLabel` 中文标签一致。选择器空库提示要引导用户先到资源库页导入本地文件（`library.importFile`）或通过配置/服务端的本地导入完成首次入库，之后即可复用；配置为原版时“从资源库导入模组”仍禁用但资源包可用。
 - **测试注意**：全新 E2E 数据目录中库为空，可在新建配置后打开资源库选择弹窗验证 `library.files` IPC 与空态提示；原生文件对话框无法用 Playwright 自动操作，`library.importFile`/`profile import-library`/`server import-library-mod` 的完整流程由单元测试与 CLI 真实运行覆盖。
+## 28. 服务端进程管理：EULA、端口、启动命令、优雅停止与退出清理
+
+- **机制/约定**：
+  - `ServerRunner` 启动前依次检查：EULA 必须为 `accepted`（`eula=false`/缺失直接 `EULA_CONFIRMATION_REQUIRED`，启动器不代同意）、端口可绑定（`0.0.0.0` 探测，`SERVER_PORT_IN_USE` 带修改 `server.properties` 的建议）、启动文件存在（jar 或 Forge/NeoForge args 文件；缺失 `SERVER_FILES_MISSING`）。Java 通过 `JavaService.ensureJava({required:{majorVersion: server.javaMajor ?? 21}, autoDownload:true})` 选择。
+  - 启动命令：jar 型 `java -Xms.. -Xmx.. -jar <jarFile> nogui`；Forge/NeoForge `java -Xms.. -Xmx.. @user_jvm_args.txt @<win/unix_args.txt> nogui`（`user_jvm_args.txt` 存在才加）。进程 cwd 必须是服务端目录，stdin/stdout/stderr 全 pipe（`windowsHide:true`），否则无法发送 `stop` 也无法捕获日志。
+  - 就绪判断：读取 stdout/stderr 行，匹配 `Done (...)!` 才把状态从 `starting` 改为 `running`；在就绪前退出（非 stop 请求）记为 `failed` 并保存 `error`/`exitCode`。同时检测 `FAILED TO BIND TO PORT`。日志行去 ANSI，保留最近 300 行到状态（供 UI 刷新后恢复），并写入 `<serverDir>/logs/lumen-server-<timestamp>.log`。
+  - 优雅停止：向 stdin 写 `stop\n`，等待 `exit`（默认 20s），超时后 `child.kill()`；`force:true` 直接 kill。`stop` 必须幂等处理进程已退出的情况，不要依赖 `kill()` 一定触发 exit 事件（测试用假子进程模拟）。Electron `before-quit` 需要 `event.preventDefault()` + 异步 `stopAllServers({timeoutMs:5000})` 然后 `app.quit()`，否则退出会遗留 Java 孤儿进程；数据目录切换与删除服务端在运行中时必须拒绝（`DATA_DIR_BUSY`/`SERVER_RUNNING`）。
+  - 真实 Fabric 26.4.1 服务端启动日志：`Starting Minecraft server on *:25565` → `Done (2.385s)! For help, type "help"`，`stopServer` 后 exitCode 0。
+
+## 29. 服务端端口分配与自动避让（原问题记录）
+
+- **旧行为**：`SERVER_PROPERTIES_TEMPLATE` 固定 `server-port=25565`，每个新实例都写 25565，**不会自动避让**；多实例同时运行会端口冲突（第二个启动报 bind 失败）。
+- **新机制**：`packages/core/src/server/ports.ts`：
+  - `parseServerPort`（正则解析 `server-port`，非法/缺失回退 25565）、`parseServerProperty`、`setServerPort`（只替换/追加该行）。
+  - `probePortAvailable(port)` 用 `net.createServer().listen({port, host:'0.0.0.0', exclusive:true})` 判断；`allocateServerPort(usedPorts, isAvailable)` 从 25565 递增，跳过已有服务端实例 `server.properties` 中的端口（`ServerManager.create` 先 `list()` 读取）与系统不可绑定的端口。
+  - `ServerDetails` 新增 `port`/`levelName`（从 `server.properties` 解析）；`create` 写模板时 `setServerPort(SERVER_PROPERTIES_TEMPLATE, allocatedPort)`。测试必须通过 `ServerManagerOptions.isPortAvailable` 注入假探测，否则本机 25565 被占用会导致预期端口不确定。
+  - 启动前再次探测端口；被外部程序或手动改成同端口的另一实例占用时拒绝启动并报 `SERVER_PORT_IN_USE`（不会自动修改已有 `server.properties`，避免运行中的配置被静默更改）。手动修改过的端口在下次创建实例时会被尊重并避让。
+
+## 30. 从配置导入服务端：过滤客户端内容与强制保留的边界
+
+- **过滤依据**：只处理 `profile.mods`（不含锁文件里的自动依赖，服务端 `addServerMod` 会重新解析依赖）；侧面判定顺序 `req.local.side → 锁文件 LockedModFile.side（Modrinth）→ 读取资源库 CAS 中本地文件 `inspectImportMetadata` → unknown`。`side === 'client'` 的模组默认过滤；`resourcepacks` 一律不导入（服务端不加载客户端资源包）。
+- **forceKeep**：匹配 project / projectId / `source:project` / title / 本地 modId（大小写不敏感）；被强制保留的本地条目复制 `local` 并写入 `allowIncompatible: true` 与原因；远程模组（Modrinth/CurseForge）没有该标记字段，仍按服务端解析添加（是否在服务端报错由加载器/服务端决定）。
+- **顺序与失败处理**：先 `createServer`（保留 MC 版本、loader 类型/版本，服务端类型与 loader 同名映射；自动分配端口）再逐个 `addServerMod`；单个模组失败收集到 `failedMods` 不中断，也不会回滚服务端。结果包含 `importedMods/forcedKeptMods/skippedClientMods/skippedResourcepacks/failedMods`。UI 中仅客户端模组提供“强制保留”复选框（发送 `source:projectId/project` 键）。
+- **测试技巧**：`importProfileToServer` 在单测中可临时替换 context 实例上的 `createServer/addServerMod/getServer` 方法（无需网络/安装器）验证过滤与标记；真实 CLI 验证则跑 Fabric 安装器并启动到 `Done`。
+
+## 31. 资源库世界：只记录路径引用，导入由目标发起复制
+
+- **设计**：世界目录可能很大，绝不能在扫描或入库时哈希/复制文件。`WorldStore` 把记录写入 `<libraryRoot>/worlds.json`（随资源库目录移动；库目录迁移时 `copyDirectory` 会一并复制 `worlds.json`）；记录来源描述（`sourceKind`/`sourceId`/`relativePath`）而非依赖绝对路径；`lastPath` 仅展示/排查，导入时始终用 Profile 当前实例目录（含自定义 `instanceDir`）或服务端目录重新解析路径。
+- **扫描**：Profile 的 `saves/*`（仅含 `level.dat` 的目录）与服务端的 `<level-name>` 目录（由 `ServerDetails.levelName` 解析，默认 `world`）。`id = w_<sha1(kind:id:relativePath)前12位>`；重复扫描 `upsert` 更新 `scannedAt`，来源消失的记录保留并显示不可用；`removeWorld` 只删记录不删文件。复制到新位置后再次扫描会出现新的路径记录（同一世界内容多条记录）——这是路径引用的预期行为。
+- **导入安全**：必须检查来源可用与 `level.dat`；比较来源与目标的解析路径（Windows 大小写不敏感）拒绝 `WORLD_SAME_LOCATION`；目标已存在默认拒绝 `WORLD_TARGET_EXISTS`，仅显式 `overwrite` 才先 `rm -rf` 目标目录（目录名经 `sanitizeWorldFolderName` 清洗，禁止路径分隔符/`..`）；来源配置游戏运行中或来源/目标服务端运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`），避免复制写入中的存档；复制使用 `copyDirectory`（保留链接重建/回退逻辑），进度只有已复制字节数（未预扫描总大小，不为了大小扫描大目录）。
