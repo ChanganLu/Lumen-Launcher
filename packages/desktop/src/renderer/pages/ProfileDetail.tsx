@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppInfo, JobProgress, ValidationDTO, VersionsResponse, FabricLoaderEntry } from '../../shared/api';
+import type { AppInfo, JobProgress, ValidationDTO, VersionsResponse } from '../../shared/api';
 import type { LauncherConfig, LoaderType, Profile } from '@lumen/core';
 import {
   LAUNCH_STATE_LABELS,
@@ -345,7 +345,8 @@ function GameSettingsCard({ profile, appInfo, onReload }: { profile: Profile; ap
   const [loaderVersion, setLoaderVersion] = useState(profile.loader.version ?? '');
   const [versions, setVersions] = useState<VersionsResponse | null>(null);
   const [versionsError, setVersionsError] = useState<string | null>(null);
-  const [loaders, setLoaders] = useState<FabricLoaderEntry[] | null>(null);
+  const [loaders, setLoaders] = useState<string[] | null>(null);
+  const [defaultLoaderVersion, setDefaultLoaderVersion] = useState<string | undefined>(undefined);
   const [loadersLoading, setLoadersLoading] = useState(false);
   const [applying, setApplying] = useState(false);
 
@@ -373,15 +374,20 @@ function GameSettingsCard({ profile, appInfo, onReload }: { profile: Profile; ap
   }, [editing, versions]);
 
   useEffect(() => {
-    if (!editing || loaderType !== 'fabric') {
+    if (!editing || loaderType === 'vanilla' || !mcVersion) {
       setLoaders(null);
+      setDefaultLoaderVersion(undefined);
       return;
     }
     let cancelled = false;
     setLoadersLoading(true);
-    call<{ loaders: FabricLoaderEntry[] }>('fabric.loaders', { minecraft: mcVersion })
+    setDefaultLoaderVersion(undefined);
+    call<{ versions: string[]; defaultVersion?: string }>('loaders.versions', { type: loaderType, minecraft: mcVersion })
       .then((res) => {
-        if (!cancelled) setLoaders(res.loaders);
+        if (!cancelled) {
+          setLoaders(res.versions);
+          setDefaultLoaderVersion(res.defaultVersion);
+        }
       })
       .catch(() => {
         if (!cancelled) setLoaders([]);
@@ -401,7 +407,7 @@ function GameSettingsCard({ profile, appInfo, onReload }: { profile: Profile; ap
         id: profile.id,
         patch: {
           minecraft: mcVersion,
-          loader: { type: loaderType, version: loaderType === 'fabric' ? loaderVersion || undefined : undefined },
+          loader: { type: loaderType, version: loaderType !== 'vanilla' ? loaderVersion || undefined : undefined },
         },
         jobId: `update-${newJobId()}`,
       });
@@ -510,29 +516,31 @@ function GameSettingsCard({ profile, appInfo, onReload }: { profile: Profile; ap
               <select className="select" value={loaderType} onChange={(e) => { setLoaderType(e.target.value as LoaderType); setLoaderVersion(''); }} data-testid="edit-loader-select">
                 <option value="vanilla">原版（Vanilla）</option>
                 <option value="fabric">Fabric</option>
+                <option value="forge">Forge</option>
+                <option value="neoforge">NeoForge</option>
               </select>
-              <span className="field-hint">Forge / NeoForge 支持计划在后续版本提供。</span>
+              <span className="field-hint">Forge / NeoForge 首次解析会运行官方安装器安装加载器。</span>
             </label>
           </div>
-          {loaderType === 'fabric' ? (
+          {loaderType !== 'vanilla' ? (
             <label className="field">
-              <span className="field-label">Fabric 加载器版本</span>
+              <span className="field-label">{loaderTypeLabel(loaderType)} 加载器版本</span>
               <select className="select" value={loaderVersion} onChange={(e) => setLoaderVersion(e.target.value)} disabled={loadersLoading} data-testid="edit-loader-version-select">
-                <option value="">自动（最新稳定版）</option>
-                {(loaders ?? []).slice(0, 40).map((l) => (
-                  <option key={l.version} value={l.version}>
-                    {l.version}
-                    {l.stable ? '（稳定）' : ''}
+                <option value="">自动（推荐{defaultLoaderVersion ? `：${defaultLoaderVersion}` : ''}）</option>
+                {(loaders ?? []).slice(0, 60).map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                    {l === defaultLoaderVersion ? '（推荐）' : ''}
                   </option>
                 ))}
               </select>
               {loadersLoading ? <span className="field-hint">正在获取加载器列表…</span> : null}
-              {loaders && loaders.length === 0 && !loadersLoading ? <span className="field-hint field-hint-error">Fabric 暂不支持该版本。</span> : null}
+              {loaders && loaders.length === 0 && !loadersLoading ? <span className="field-hint field-hint-error">{loaderTypeLabel(loaderType)} 暂不支持该版本。</span> : null}
             </label>
           ) : null}
           <div className="inline-row">
             <button className="btn btn-primary" onClick={() => void apply()} disabled={applying} data-testid="edit-game-apply">
-              {applying ? '正在更新并解析…' : '应用更改'}
+              {applying ? '正在更新并解析（Forge/NeoForge 首次需运行安装器，可能要几分钟）…' : '应用更改'}
             </button>
             <button className="btn" onClick={() => setEditing(false)} disabled={applying}>
               取消

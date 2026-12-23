@@ -1,5 +1,69 @@
 # CHANGELOG
 
+## [0.4.0] - 2026-12-23
+
+### 客户端加载器：Forge / NeoForge
+
+- **Forge 支持**（`packages/core/src/loaders/forge.ts`、`loaders/installer.ts`）：从 `maven.minecraftforge.net` 读取 `maven-metadata.xml` 与 `promotions_slim.json`（推荐/latest 版本，缓存 30 分钟）。安装器 jar 通过 `.sha1` 校验后下载，并以 `--installClient <dir>` 运行；`versions/<mc>-forge-<ver>/<mc>-forge-<ver>.json` 被合并进生效版本 JSON（`mainClass net.minecraftforge.bootstrap.ForgeBootstrap`、`--launchTarget forge_client`），解析器会校验并入库安装器生成的依赖库（包括 URL 为空、由安装器本地生成的 `net.minecraftforge:forge:...:client` 分类器 jar）。
+- **NeoForge 支持**（`packages/core/src/loaders/neoforge.ts`）：从 `maven.neoforged.net/releases` 读取版本列表（官方不可达时回退 BMCLAPI 镜像），实现 NeoForge 版本号→Minecraft 版本映射（`21.11.48 → 1.21.11`、`20.4.x → 1.20.4`、`26.4.1.5-beta → 26.4.1`，并按已知 MC 版本集合消歧）与稳定版优先排序。官方 Maven 不可达时自动生成“镜像改写安装器”（重写内嵌 `version.json`/`install_profile.json` 中的 neoforged Maven 地址为 `https://bmclapi2.bangbang93.com/maven/`，并把版本号中的 `+` 编码为 `%2B`），预下载依赖库到资源库后再复制到安装目录（带 429 限流退避），运行 `--installClient`（主类 `net.neoforged.fml.startup.Client`，带 `--fml.*` 参数）；生成的锁文件中的库 URL 还原为官方地址。
+- **版本选择 UI / CLI**：桌面端新建配置与“游戏与加载器”编辑的加载器下拉新增 Forge / NeoForge，按所选 MC 版本异步加载可选加载器版本并标注推荐版本；CLI `profile create/update --loader forge|neoforge [--loader-version ...]`。新增 IPC `loaders.versions`（Fabric/Forge/NeoForge 通用）。
+- 解析/启动校验扩展：启动前校验 Forge/NeoForge 加载器版本与 MC 兼容性（`LOADER_INCOMPATIBLE`）；版本 JSON 合并、库解析、natives、classpath 与 dry-run 启动命令均支持这两个加载器。
+
+### 本地模组 / 资源包导入（版本检查 + 强制导入）
+
+- **导入前检查**（`packages/core/src/importer/inspect.ts`、`versions.ts`、`importer/packFormats.ts` + 内置 479 条 `data/pack-formats.json`）：
+  - Fabric：`fabric.mod.json`（`depends.minecraft` / `depends.fabricloader`，支持 `*`、`x`、比较符、多段 AND、`||`、`a - b`、`~`、`^` 等 npm-semver 风格范围）；
+  - Quilt：`quilt.mod.json`（识别并提示本启动器仅支持 Fabric/Forge/NeoForge）；
+  - Forge / NeoForge：`META-INF/mods.toml` 与 `META-INF/neoforge.mods.toml`（`[[mods]]` 的 modId/version/displayName，`[[dependencies.*]]` 的 mandatory/versionRange，Maven 范围语法 `[a,b)`、`[a,)`、多段逗号、无括号软约束；根据 `neoforge`/`forge` 依赖判断加载器家族，无法判断时按通用处理并提示）；旧版 `mcmod.info`（mcversion 精确比较）；
+  - 资源包：`pack.mcmeta` 的 `pack_format`、`supported_formats`（数字 / `[min,max]` / `{min_inclusive,max_inclusive}`）、`min_format`/`max_format`；目标格式来自内置表 + 缓存（`meta/pack_formats.json`）+ 可选联网刷新（misode/mcmeta 数据集，经 jsDelivr）；
+  - 无法识别的文件视为不兼容并说明原因；原版配置不能导入模组（资源包不受限）。
+- **导入与强制导入**：兼容文件一键导入；不兼容时默认拒绝并列出原因，用户可在界面勾选确认后“强制导入”或 CLI 加 `--force`。文件本体保存到内容寻址资源库（`source: 'local'`，`pinnedVersionId = sha1`），Profile 需求记录 `local` 元数据（filename/sha1/sha512/size/format/modId/version/allowIncompatible/reasons）。强制导入的文件在启动日志与 UI 中明确警告“若游戏/加载器报错请移除或更换”，具体是否真的崩溃交由游戏/加载器判断。
+- **桌面端 UI**：模组/资源包区块新增“从本地文件导入…”按钮（`dialog.pickFile`）与检查结果弹窗 `LocalImportDialog`（格式、modId/版本、MC/加载器约束、资源包格式、不兼容原因、强制导入复选框）；列表中展示“本地导入 / 强制导入（不兼容）”徽标与原因，本地条目隐藏远端版本覆盖。新增 IPC：`dialog.pickFile`、`profiles.inspectImport`、`profiles.importFile`。CLI：`lumen profile import <id> <文件> [--kind mod|resourcepack] [--force]`。
+
+### 服务端：更多类型、删除实例、服务端模组
+
+- **类型扩展**：在 Paper / Purpur / Vanilla 基础上新增 **Fabric / Forge / NeoForge** 服务端（`packages/core/src/server/{providers,serverManager}.ts`、`loaders/installer.ts`）：
+  - Fabric：使用官方 `fabric-installer` CLI（`server -dir ... -mcversion ... -loader ... -downloadMinecraft`），生成 `fabric-server-launch.jar`、`server.jar`、`libraries/`；
+  - Forge：`--installServer`，生成 `libraries/net/minecraftforge/forge/<mc>-<ver>/{win_args,unix_args}.txt`、`forge-<mc>-<ver>-shim.jar`；
+  - NeoForge：`--installServer`（必要时使用镜像改写安装器 + 预下载依赖），生成 `libraries/net/neoforged/neoforge/<ver>/{win_args,unix_args}.txt`；
+  - `server.json` 升级为 `formatVersion: 2`（`launch`、`loaderVersion`、`mods`、`lockedMods`；旧 v1 文件可读并自动补全默认值）；启动提示按类型生成（jar 型 `-jar <jar> nogui`，Forge/NeoForge 为 `@user_jvm_args.txt @libraries/.../win_args.txt|unix_args.txt nogui`）；继续严格分离 `<数据>/servers/<id>` 并生成 `eula=false` 模板，EULA 仍只能由用户显式确认后写 `eula=true`。
+- **删除服务端实例**：`ServerManager.deleteServer(id, {confirmed:true})` 递归删除该服务端目录（含世界、配置、库、模组），**不删除资源库共享对象**；必须显式确认。桌面端服务端卡片新增“删除服务端…”按钮 + 二次确认弹窗（说明目录与不可撤销）；CLI `lumen server delete <id> --yes`（未带 `--yes` 给出可读错误与将删除的目录）。
+- **服务端模组**：Fabric / Forge / NeoForge 服务端支持添加/移除模组（Modrinth、CurseForge 或本地导入，复用客户端需求解析：自动选匹配 MC 与加载器版本、必需依赖、通道）：
+  - `ServerManager.addServerMod / removeServerMod / installServerMods / inspectServerMod / importServerMod`；模组下载并校验后写入资源库，再复制到 `<serverDir>/mods/<filename>`；移除时重新解析依赖并只清理之前由启动器物化的过期文件（不删除用户手动放入的其它 jar）；本地导入同样做版本/加载器检查并支持 `force`（记录 `allowIncompatible` 与原因）。
+  - Paper / Purpur / Vanilla 添加模组时返回可读错误 `SERVER_NO_MODS`（提示使用插件或改用模组型服务端）。
+  - 桌面端服务端卡片新增“服务端模组”区域：需求与已安装文件列表、依赖子行、移除按钮、Modrinth/CurseForge 输入添加（来源/通道/进度条）、本地模组导入弹窗；新增 IPC `servers.delete/addMod/removeMod/inspectMod/importMod/installMods`。
+  - CLI：`server versions/builds/create` 支持全部六种类型（自动/指定加载器版本）；`server mods <id>`、`server add-mod <id> <项目名> [--source --channel]`、`server import-mod <id> <文件> [--force]`、`server remove-mod <id> <序号|项目名>`、`server delete <id> --yes`。
+
+### 修复与基础设施
+
+- 修复加载器生成库只登记元数据、未写入 CAS 导致 Forge 客户端安装后校验报“依赖库在资源库中缺失”的问题（改为统一 `addBuffer` 入库）。
+- 修正 BMCLAPI Maven 镜像映射：`maven.neoforged.net/releases/...` → `https://bmclapi2.bangbang93.com/maven/...`（去掉 `releases` 段）；Fabric `maven.fabricmc.net` 映射不变。
+- FabricService 新增 `listGameVersions()`（服务端 Fabric 版本列表）与 `installerInfo()`（官方安装器最新版本 + SHA1）；新增 `versions.ts`（版本号比较、semver / Maven 范围判定）。
+- Profile 解析器新增公开 `resolveModRequirements()` 供服务端模组复用。
+- 资源库对象类型新增 `loader_installer` / `loader_library`（详见 `library/resourceLibrary.ts`）。
+- 版本号升至 **0.4.0**（根与各 package.json、CLI、桌面端、默认 launcherVersion、User-Agent）。
+- 文档：`docs/PITFALLS.md` 新增第 19–24 条；`docs/AGENTS.md`、`docs/HANDOFF.md` 更新；新增 `archive/README.md`。
+
+### 验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**12 个测试文件 / 128 个测试全部通过**（新增 `packages/core/test/importers.test.ts` 18 个用例：semver/Maven 范围、NeoForge 版本映射与排序、Fabric/Forge/NeoForge/Quilt/旧 mcmod.info 模组检查、资源包格式检查、内置格式表、ServerManager v1 兼容/删除确认/CAS 保留/`SERVER_NO_MODS`/本地模组导入-拒绝-强制-移除清理-重复添加）；原 110 个测试全部保持通过。
+- `pnpm build`（CLI + 桌面端）通过；桌面端 `pnpm e2e`（全新临时数据目录）全部通过并生成截图。
+- **真实端到端验证（`--data-dir .dev-data`，不触碰用户真实数据目录）**：
+  - `server create --type fabric --mc 26.4.1`：真实运行 Fabric Installer 2.0.1 生成 `fabric-server-launch.jar`（Loader 0.20.1）；`server add-mod fabric-api` 成功下载并物化 `fabric-api-0.170.1+26.4.1.jar`；`server import-mod` 兼容 Fabric 模组成功、不兼容模组默认拒绝、`--force` 强制导入并记录原因；`server remove-mod` 清理文件；`server accept-eula` 输出正确启动提示；`server delete --yes` 删除目录且资源库对象保留（`library stats` 仍显示共享对象）。
+  - `server create --type forge --mc 1.21.11`：Forge 61.2.6 服务端安装成功（生成 win/unix args 与 shim jar）；`server delete --yes` 成功。
+  - `server create --type neoforge --mc 26.4.1`：镜像改写安装器 + 预下载 + 退避重试后 NeoForge 26.4.1.5-beta 服务端安装成功（生成 `libraries/net/neoforged/neoforge/26.4.1.5-beta/{win,unix}_args.txt`），`accept-eula` 启动提示正确，`server delete --yes` 成功。
+  - 客户端 Profile：`profile create --loader neoforge --mc 26.4.1 --loader-version 26.4.1.5-beta` 解析成功（`neoforge-26.4.1.5-beta` / `net.neoforged.fml.startup.Client`），`profile install` 完成（5508 文件），`--dry-run` 命令含 `--fml.neoForgeVersion 26.4.1.5-beta --fml.mcVersion 26.4.1`；`profile create --loader forge --mc 1.21.11 --loader-version 61.2.6` 解析成功（`1.21.11-forge-61.2.6` / `net.minecraftforge.bootstrap.ForgeBootstrap`），`profile install` 完成（4709 文件），`--dry-run` 命令含 `--launchTarget forge_client`。
+  - `profile import` 兼容 Fabric 模组成功入锁；不兼容文件默认拒绝；`--force` 后 dry-run 日志输出强制导入警告；验证后已从 `.dev-data` 的 Fabric 测试 Profile 中移除本地测试模组。
+
+### 已知限制（0.4.0）
+
+- Forge / NeoForge 客户端本轮完成了真实安装器安装、解析、安装到实例与 `--dry-run` 命令验证；**尚未在本轮用这两个加载器真实启动到主菜单**（Fabric 26.4.1 真实启动在之前版本已验证）；若遇到具体启动问题请附 `<数据目录>/logs/launcher.log`。
+- 服务端仍不提供进程启动/控制（只生成目录、模板、启动提示与模组）；服务端模组不实现 `shared` 硬链接策略（默认真实复制）；Paper/Purpur 的插件管理未实现。
+- NeoForge 官方 Maven 在本机网络不可达，依赖 BMCLAPI 镜像；BMCLAPI 同 IP 有短时请求限流（约 10 次/分钟）且偶发 302 到不可用镜像，首次安装 NeoForge 可能需要数分钟等待退避重试；镜像是否为最新版本取决于 BMCLAPI 同步。
+- 26.4.1 的 NeoForge 目前仅有 beta 版本（`26.4.1.x-beta`），默认选择最新（预发布）。
+- CurseForge 服务端/客户端模组仍需用户自己的 `x-api-key`，本轮未用真实 key 联调；Quilt 模组只识别并提示不支持，没有 Quilt 加载器。
+- macOS / Linux 仍无实机验证；复制策略每 Profile 约数百 MB 磁盘占用；打包安装程序未实现。
+
 ## [0.3.3] - 2026-12-22
 
 ### 文档补充（发布准备）

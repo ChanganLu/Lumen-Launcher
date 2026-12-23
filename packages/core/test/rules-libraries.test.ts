@@ -214,6 +214,9 @@ describe('镜像映射', () => {
     expect(toBmclapiUrl('https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar')).toBe(
       'https://bmclapi2.bangbang93.com/maven/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar',
     );
+    expect(toBmclapiUrl('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml')).toBe(
+      'https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/maven-metadata.xml',
+    );
     expect(toBmclapiUrl('https://meta.fabricmc.net/v2/versions/loader')).toBe(
       'https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/loader',
     );

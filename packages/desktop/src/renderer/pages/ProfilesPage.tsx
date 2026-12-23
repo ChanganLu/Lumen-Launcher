@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppInfo, FabricLoaderEntry, JobProgress, VersionsResponse } from '../../shared/api';
+import type { AppInfo, JobProgress, VersionsResponse } from '../../shared/api';
 import type { LauncherConfig, LoaderType, Profile } from '@lumen/core';
 import { call, formatTime, loaderTypeLabel } from '../lib';
 import { Modal, Spinner, useToast } from '../ui';
@@ -208,7 +208,8 @@ function CreateProfileDialog({
   const [versionsError, setVersionsError] = useState<string | null>(null);
   const [versionsLoading, setVersionsLoading] = useState(true);
   const [loaderType, setLoaderType] = useState<LoaderType>('vanilla');
-  const [loaders, setLoaders] = useState<FabricLoaderEntry[] | null>(null);
+  const [loaders, setLoaders] = useState<string[] | null>(null);
+  const [defaultLoaderVersion, setDefaultLoaderVersion] = useState<string | undefined>(undefined);
   const [loadersLoading, setLoadersLoading] = useState(false);
   const [loadersError, setLoadersError] = useState<string | null>(null);
   const [loaderVersion, setLoaderVersion] = useState('');
@@ -233,17 +234,22 @@ function CreateProfileDialog({
   }, [loadVersions]);
 
   useEffect(() => {
-    if (loaderType !== 'fabric' || !mcVersion) {
+    if (loaderType === 'vanilla' || !mcVersion) {
       setLoaders(null);
+      setDefaultLoaderVersion(undefined);
       return;
     }
     let cancelled = false;
     setLoadersLoading(true);
     setLoadersError(null);
     setLoaderVersion('');
-    call<{ loaders: FabricLoaderEntry[]; stale: boolean }>('fabric.loaders', { minecraft: mcVersion })
+    setDefaultLoaderVersion(undefined);
+    call<{ versions: string[]; defaultVersion?: string }>('loaders.versions', { type: loaderType, minecraft: mcVersion })
       .then((res) => {
-        if (!cancelled) setLoaders(res.loaders);
+        if (!cancelled) {
+          setLoaders(res.versions);
+          setDefaultLoaderVersion(res.defaultVersion);
+        }
       })
       .catch((error) => {
         if (!cancelled) {
@@ -271,7 +277,7 @@ function CreateProfileDialog({
           name: name.trim(),
           minecraft: mcVersion,
           loaderType,
-          loaderVersion: loaderType === 'fabric' && loaderVersion ? loaderVersion : undefined,
+          loaderVersion: loaderType !== 'vanilla' && loaderVersion ? loaderVersion : undefined,
         },
         jobId: `create-${mcVersion}`,
       });
@@ -283,7 +289,7 @@ function CreateProfileDialog({
     }
   };
 
-  const fabricUnsupported = loaderType === 'fabric' && !loadersLoading && loaders !== null && loaders.length === 0;
+  const loaderUnsupported = loaderType !== 'vanilla' && !loadersLoading && loaders !== null && loaders.length === 0;
 
   return (
     <Modal
@@ -295,8 +301,8 @@ function CreateProfileDialog({
           <button className="btn" onClick={onClose} disabled={creating}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={creating || !name.trim() || !mcVersion || fabricUnsupported} data-testid="create-profile-submit">
-            {creating ? '正在创建并解析…' : '创建'}
+          <button className="btn btn-primary" onClick={submit} disabled={creating || !name.trim() || !mcVersion || loaderUnsupported} data-testid="create-profile-submit">
+            {creating ? '正在创建并解析（Forge/NeoForge 首次会运行安装器，可能需要几分钟）…' : '创建'}
           </button>
         </>
       }
@@ -344,24 +350,26 @@ function CreateProfileDialog({
             <select className="select" value={loaderType} onChange={(e) => setLoaderType(e.target.value as LoaderType)} data-testid="create-profile-loader">
               <option value="vanilla">原版（Vanilla）</option>
               <option value="fabric">Fabric</option>
+              <option value="forge">Forge</option>
+              <option value="neoforge">NeoForge</option>
             </select>
-            <span className="field-hint">Forge / NeoForge 支持计划在后续版本提供。</span>
+            <span className="field-hint">Forge / NeoForge 首次解析会运行官方安装器安装加载器（NeoForge 在官方源不可达时自动改写为 BMCLAPI 镜像）。</span>
           </label>
-          {loaderType === 'fabric' ? (
+          {loaderType !== 'vanilla' ? (
             <label className="field">
-              <span className="field-label">Fabric 加载器版本</span>
-              <select className="select" value={loaderVersion} onChange={(e) => setLoaderVersion(e.target.value)} disabled={loadersLoading || fabricUnsupported} data-testid="create-profile-loader-version">
-                <option value="">自动（最新稳定版{loaders && loaders.length > 0 ? `：${(loaders.find((l) => l.stable) ?? loaders[0])?.version}` : ''}）</option>
-                {(loaders ?? []).slice(0, 40).map((l) => (
-                  <option key={l.version} value={l.version}>
-                    {l.version}
-                    {l.stable ? '（稳定）' : ''}
+              <span className="field-label">{loaderType === 'fabric' ? 'Fabric' : loaderType === 'forge' ? 'Forge' : 'NeoForge'} 加载器版本</span>
+              <select className="select" value={loaderVersion} onChange={(e) => setLoaderVersion(e.target.value)} disabled={loadersLoading || loaderUnsupported} data-testid="create-profile-loader-version">
+                <option value="">自动（推荐{defaultLoaderVersion ? `：${defaultLoaderVersion}` : ''}）</option>
+                {(loaders ?? []).slice(0, 60).map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                    {l === defaultLoaderVersion ? '（推荐）' : ''}
                   </option>
                 ))}
               </select>
               {loadersLoading ? <span className="field-hint">正在获取适用于 {mcVersion} 的加载器列表…</span> : null}
               {loadersError ? <span className="field-hint field-hint-error">{loadersError}</span> : null}
-              {fabricUnsupported ? <span className="field-hint field-hint-error">Fabric 暂不支持 Minecraft {mcVersion}，请选择其它版本或改用原版。</span> : null}
+              {loaderUnsupported ? <span className="field-hint field-hint-error">{loaderType === 'fabric' ? 'Fabric' : loaderType === 'forge' ? 'Forge' : 'NeoForge'} 暂不支持 Minecraft {mcVersion}，请选择其它版本或加载器。</span> : null}
             </label>
           ) : (
             <div />

@@ -1,5 +1,7 @@
 import type {
   ConfigPatch,
+  ImportInspection,
+  ImportKind,
   PublicAccount,
   CreateProfileInput,
   EffectiveStrategy,
@@ -137,6 +139,8 @@ export type {
   ConfigPatch,
   CreateProfileInput,
   FabricLoaderEntry,
+  ImportInspection,
+  ImportKind,
   JavaProbe,
   JobProgress,
   LauncherConfig,

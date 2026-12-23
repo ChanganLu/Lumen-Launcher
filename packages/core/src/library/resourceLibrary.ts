@@ -26,6 +26,7 @@ export type ObjectKind =
   | 'mod'
   | 'resourcepack'
   | 'server'
+  | 'loader_installer'
   | 'other';
 
 export interface LibraryObjectMeta {

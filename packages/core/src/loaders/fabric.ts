@@ -125,6 +125,53 @@ export class FabricService {
     }
   }
 
+  /** 列出 Fabric 支持的正式游戏版本（来自 Fabric Meta 的 /v2/versions/game） */
+  async listGameVersions(options?: { force?: boolean; signal?: AbortSignal }): Promise<string[]> {
+    const cachePath = path.join(this.mojang.loadersDir(), 'fabric-game-versions.json');
+    try {
+      const cached = JSON.parse(await fsp.readFile(cachePath, 'utf8')) as { fetchedAt: string; versions: string[] };
+      if (!options?.force && Array.isArray(cached.versions) && Date.now() - Date.parse(cached.fetchedAt) < this.cacheMaxAgeMs) {
+        return cached.versions;
+      }
+    } catch {
+      /* 缓存不存在 */
+    }
+    const url = `${OFFICIAL_URLS.fabricMeta}/v2/versions/game`;
+    const raw = await this.http.getJson<{ version?: string; stable?: boolean }[]>(url, { signal: options?.signal });
+    const versions = (raw ?? [])
+      .filter((item) => item?.stable !== false && typeof item?.version === 'string')
+      .map((item) => item.version as string);
+    await fsp.mkdir(path.dirname(cachePath), { recursive: true });
+    await fsp.writeFile(cachePath, JSON.stringify({ fetchedAt: new Date().toISOString(), versions }, null, 2), 'utf8');
+    return versions;
+  }
+
+  /** Fabric 官方安装器（net.fabricmc:fabric-installer）最新版本及 SHA1（用于服务端安装） */
+  async installerInfo(): Promise<{ versionName: string; fileName: string; url: string; sha1?: string }> {
+    const base = `${OFFICIAL_URLS.fabricMaven}/net/fabricmc/fabric-installer`;
+    const { text } = await this.http.getText(`${base}/maven-metadata.xml`);
+    const versions = [...text.matchAll(/<version>([^<]+)<\/version>/g)].map((m) => m[1]!.trim());
+    if (versions.length === 0) {
+      throw new LauncherError('无法获取 Fabric 安装器版本', {
+        code: 'FABRIC_META_UNAVAILABLE',
+        suggestion: '请检查网络连接后重试。',
+      });
+    }
+    // 取最新正式版（如 2.0.1；跳过包含 -snapshot/-beta 的版本）
+    const sorted = versions.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    const versionName = [...sorted].reverse().find((v) => !/-(snapshot|beta|alpha)/i.test(v)) ?? sorted[sorted.length - 1]!;
+    const fileName = `fabric-installer-${versionName}.jar`;
+    const url = `${base}/${versionName}/${fileName}`;
+    let sha1: string | undefined;
+    try {
+      const sidecar = await this.http.getText(`${url}.sha1`, { timeoutMs: 15_000 });
+      sha1 = normalizeHash(sidecar.text.trim().split(/\s+/)[0] ?? '');
+    } catch (error) {
+      this.logger.warn(`获取 Fabric 安装器 SHA1 失败：${errorMessage(error)}`);
+    }
+    return { versionName, fileName, url, sha1 };
+  }
+
   async getProfileJson(mcVersion: string, loaderVersion: string, options?: { signal?: AbortSignal }): Promise<{ json: VersionJson; raw: string; fromCache: boolean }> {
     const cachePath = this.profileCachePath(mcVersion, loaderVersion);
     try {

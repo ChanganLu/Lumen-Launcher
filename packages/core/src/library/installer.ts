@@ -338,7 +338,22 @@ export class Installer {
   async resolveProfile(profileId: string, hooks?: JobHooks): Promise<Profile> {
     hooks?.onProgress?.({ jobId: hooks?.jobId, phase: 'resolve', label: '解析游戏版本、加载器与模组版本…' });
     const profile = await this.store.get(profileId);
-    const lock = await this.resolver.resolve(profile, { signal: hooks?.signal });
+    const onProgress = hooks?.onProgress;
+    const lock = await this.resolver.resolve(profile, {
+      signal: hooks?.signal,
+      onProgress: onProgress
+        ? (p) =>
+            onProgress({
+              jobId: hooks?.jobId,
+              phase: p.phase,
+              label: p.label,
+              done: p.done,
+              total: p.total,
+              bytesDone: p.bytesDone,
+              bytesTotal: p.bytesTotal,
+            })
+        : undefined,
+    });
     profile.locked = lock;
     await this.store.save(profile);
     await this.updateUsage();
@@ -411,6 +426,19 @@ export class Installer {
         skipped++;
         if (spec.size !== undefined) skipBytes += spec.size;
         continue;
+      }
+      if (!spec.url) {
+        // 没有远程下载地址的对象（本地导入文件、加载器生成的库）：资源库对象缺失时无法自动补下
+        if (spec.kind === 'mod' || spec.kind === 'resourcepack') {
+          throw new LauncherError(`本地导入文件的资源库对象缺失：${spec.name}`, {
+            code: 'LOCAL_FILE_MISSING',
+            suggestion: '请移除该条目后重新导入本地文件（资源库对象不会自动清理，可能已被手动删除）。',
+          });
+        }
+        throw new LauncherError(`加载器生成的依赖库在资源库中缺失：${spec.name}`, {
+          code: 'LOADER_LIBRARY_MISSING',
+          suggestion: '请点击“重新解析”以重新运行加载器安装器补全依赖库；若仍失败请查看 logs/launcher.log。',
+        });
       }
       const hashes = collectHashes(spec.hashSpec);
       const task: DownloadTask = {

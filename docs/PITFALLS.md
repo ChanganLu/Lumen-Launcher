@@ -110,3 +110,48 @@
 - **现象**：用户用自己新注册的 Azure 公共客户端走设备码流程：设备码授权成功（Microsoft 页面提示“已登录到 XXX”）、Xbox Live `user/authenticate` 成功、XSTS `authorize` 成功，但 `POST https://api.minecraftservices.com/authentication/login_with_xbox` 返回 **HTTP 403**：`{"path":"/authentication/login_with_xbox","errorMessage":"Invalid app registration, see https://aka.ms/AppRegInfo for more information"}`。同一账号在 HMCL 中可以正常登录。
 - **调查**：打开实时诊断日志逐步确认失败位置在最后一步；对照 HMCL 源码，scope（`XboxLive.signin offline_access`）、`RpsTicket: d=<token>`、XSTS RelyingParty 与 identityToken 格式一致；本机 Node fetch 直连各端点可达。查 `aka.ms/AppRegInfo` 与 Microsoft Q&A（2026-05 韩语帖、2026-07 英语帖、2026-08 含官方志愿者回复的帖子）：**Minecraft Services 对可调用其认证接口的 Entra Client ID 实行 allowlist，新注册应用默认不在名单中**，与 Entra 内的账户类型/公共客户端流/重定向 URI/API 权限无关。需要按 Minecraft 帮助文章（<https://help.minecraft.net/hc/en-us/articles/16254801392141>）提交应用审批表单（Microsoft Q&A 的 2026-08 获批案例给出了 `forms.cloud.microsoft` 表单链接，获批者收到 Mojang Enforcement 的邮件确认加入 allow list）；也有开发者被指引到 Xbox Developer / ID@Xbox 且审批不保证通过。HMCL/Prism 能用是因为它们早已获批的 Client ID。
 - **避坑**：不要把“403 Invalid app registration”笼统归因于“账号没买游戏”或网络问题——应在 `loginWithXbox` 里单独识别（`status===403 && /invalid app registration/i`）并抛出专门错误 `MC_APP_NOT_ALLOWLISTED`，给出 `aka.ms/AppRegInfo` 与审批流程建议；文档明确说明申请路径、审批不保证、期间可用离线账号，并提醒不要复用其它启动器的 Client ID。同时桌面端需要把登录各阶段写入 `<数据目录>/logs/launcher.log`（此前是 silentLogger，导致用户侧失败无迹可查——这是本轮排障花费时间的主要原因）。
+
+## 19. NeoForge 官方 Maven 不可达、`--mirror` 无效与 BMCLAPI 限流/`+` 号
+
+- **现象**：本机访问 `https://maven.neoforged.net/releases/...` TCP 超时（curl -4/-6 均超时，DNS 能解析），NeoForge 元数据与安装器/依赖库都无法从官方下载。改装 BMCLAPI 镜像（`https://bmclapi2.bangbang93.com/maven/...`）后：
+  1. 发现正确路径是 `/maven/<group>/...`，**不能**直接拼 `releases`（`/maven/releases/...` 返回 404）；`toBmclapiUrl` 对 `maven.neoforged.net` 需要去掉 `/releases/` 前缀。
+  2. 安装器自带 `--mirror` 参数只改少量地址，内嵌 `version.json`/`install_profile.json` 里的库 URL 仍是 neoforged 官方地址，安装直接卡死/失败。
+  3. 把安装器 jar 解包重写 JSON 中官方地址为 BMCLAPI 后，安装器仍随机报 “These libraries failed to download”：BMCLAPI 对同一 URL 会 302 到多个第三方镜像，部分镜像不可用（curl -L 最终 302 或超时），且同 IP 有短时限流（响应头 `X-RateLimit-Limit-short: 10`，触发时 HTTP 429）。
+  4. 带 `+` 的版本号（如 `net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7`）在 BMCLAPI 路径中不编码时返回 302，编码为 `%2B` 才 200。
+- **避坑**：
+  - 重打包安装器（`createMirroredNeoForgeInstaller`）：解压 jar → 把 `version.json`/`install_profile.json` 中 `https://maven.neoforged.net/releases/` 替换为 `https://bmclapi2.bangbang93.com/maven/` → 对含镜像地址的行把 `+` 替换为 `%2B` → 重新 zip；解析安装器生成的版本 JSON 时 `normalizeNeoForgeUrls` 把镜像前缀还原为官方并把 `%2B` 还原为 `+`。
+  - 不要依赖安装器自己下载库：**预下载（preseed）** —— 从镜像安装器的两个 JSON 中收集所有 `downloads.artifact`（**不要按 `net/` 前缀过滤**，org/com 组同样走 BMCLAPI），逐个用启动器的 `ResourceLibrary.ensureObject` 下载并校验入库 CAS（已有对象直接复用），再复制到 `<installDir>/libraries/<path>`；安装器校验到文件存在且校验和有效会跳过下载。下载失败时对 429/Too Many 做递增等待（10s→60s，最多 8 次），其它错误短退避；首次创建需下载几十个依赖库，可能耗时数分钟，失败后重试会复用 CAS 中已下好的库。
+  - 排查安装器失败时先看其自身日志（`<serverDir>/<installer>.log` 或 launcher.log 的安装器输出），并直接 curl 镜像 URL 验证。
+
+## 20. Forge 客户端 `net.minecraftforge:forge:...:client` 分类器 jar URL 为空且 Maven 404
+
+- **现象**：Forge 安装器生成的 `versions/<mc>-forge-<ver>/<mc>-forge-<ver>.json` 中，52 个库几乎都带 artifact sha1 和 URL，但 `net.minecraftforge:forge:<mc>-<ver>:client` 的 `downloads.artifact.url` 是空字符串、Maven 上也没有该文件——它由安装器在本地 `libraries/net/minecraftforge/forge/<mc>-<ver>/` 下生成。原 `resolveLibraries` 会因无 URL 跳过或报错；保留该条目后，解析器入库阶段又只 `registerObject` 而没有把文件写进 CAS，导致 `profile install` 报 `LOADER_LIBRARY_MISSING`（加载器生成的依赖库在资源库中缺失）。
+- **避坑**：`resolveLibraries` 对 `artifact.url === ''` 且有 sha1 的条目保留为 `{url:'', localArtifact:true}` 并进入 classpath；解析器对 loader 安装目录的 `libraries/` 文件逐个读入校验，**统一用 `addBuffer` 写入 CAS**（不能只 registerObject），回填 sha1/sha256/sha512/size；下载阶段对 `url` 为空的对象若 CAS 中存在则复用，否则给出重新解析的提示。修改后 Forge 解析→安装→dry-run 实测通过。
+
+## 21. Fabric 服务端 `/server/jar` 已 404；改用 `fabric-installer` CLI
+
+- **现象**：想复用客户端安装方式下载 `https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/server/jar` 时返回 404；`net.fabricmc:fabric-server-launch` 也不在 Maven 中。
+- **避坑**：下载官方 `net.fabricmc:fabric-installer`（`https://maven.fabricmc.net/net/fabricmc/fabric-installer/{ver}/fabric-installer-{ver}.jar` + `.sha1`，通过 `maven-metadata.xml` 取最新非预发布版本），用 `java -jar fabric-installer-<ver>.jar server -dir <serverDir> -mcversion <mc> -loader <loader> -downloadMinecraft` 安装；产物为 `fabric-server-launch.jar`（Main-Class `net.fabricmc.loader.impl.launch.server.FabricServerLauncher`，Class-Path 指向 `libraries/`）、`server.jar` 与 `libraries/`。启动命令 `java -Xms.. -Xmx.. -jar fabric-server-launch.jar nogui`。BMCLAPI 不镜像 fabric-installer，需允许回退官方 Fabric Maven。
+
+## 22. 资源包格式表数据源：raw.githubusercontent 不稳定，改用 jsDelivr
+
+- **现象**：需要 MC 版本 → 资源包 `pack_format` 的映射（1.20.1→15、1.21.8→64、1.21.11→75、26.4.1→104 等）。`raw.githubusercontent.com` 请求常失败/超时，且离线时要能把检查跑通。
+- **避坑**：内置一份由 `misode/mcmeta` 数据集整理的 `packages/core/src/importer/data/pack-formats.json`（479 条，随包发布，保证离线可用）；联网刷新走 jsDelivr：`https://cdn.jsdelivr.net/gh/misode/mcmeta@summary/versions/data.min.json`，结果缓存到 `<数据目录>/meta/pack_formats.json`；检查资源包时解析 `pack.mcmeta` 的 `pack_format` / `supported_formats`（数字、`[min,max]`、`{min_inclusive,max_inclusive}`）/ `min_format` / `max_format`（可能为 `[major,minor]`）。
+
+## 23. 服务端目录、删除与模组的边界约定
+
+- **约定**：服务端实例在 `<数据目录>/servers/<id>`，与客户端 `instances/` 严格分离；`server.json` 使用 `formatVersion: 2`（`launch` 描述 jar 或 args 启动方式、`loaderVersion`、`mods/lockedMods`），读取旧 v1 文件时自动补齐默认值。
+- **删除**：`deleteServer(id, {confirmed:true})` 只递归删除 `servers/<id>`，**不触碰** `library/objects`（共享对象由引用计数展示、不自动删除）；未显式确认时抛 `DELETE_CONFIRMATION_REQUIRED`。UI 用 ConfirmDialog 展示将被删除的完整目录；CLI 需 `--yes`。
+- **服务端模组**：Fabric/Forge/NeoForge 才允许添加（Paper/Purpur/Vanilla 抛 `SERVER_NO_MODS` 并提示插件/改用模组型服务端）；需求解析复用 `ProfileResolver.resolveModRequirements`；文件入库 CAS 后复制到 `<serverDir>/mods/`（不是链接）；移除/变更模组时只删除**之前 lockedMods 中记录、现在不再需要**的文件名（经 `path.basename` 校验），绝不清空整个 mods/，以免误删用户手动放入的 jar；本地导入先检查版本/加载器，不兼容必须显式 `force`。
+- **启动提示**：jar 型 `java ... -jar <jar> nogui`；Forge/NeoForge 的参数文件启动型使用 `java ... @user_jvm_args.txt @libraries/.../win_args.txt|unix_args.txt nogui`（Windows 用 win_args，其它平台用 unix_args）。服务端进程启动/控制仍未实现。
+
+## 24. 本地导入检查的语义细节（强制导入）
+
+- **现象/约束**：用户希望导入本地模组/资源包时做版本检查，不匹配时可强制导入、启动时若真不匹配由游戏报错。
+- **避坑**：
+  - Fabric 的 `depends.fabricloader` 也属于版本检查的一部分（最初只检查了 `depends.minecraft`，导致加载器版本不匹配仍被判定兼容；已补充 semver 范围检查，未声明约束时跳过并提示）。
+  - Forge/NeoForge 的 `versionRange` 是 Maven 范围语法：`[a,b)`、`(a,b)`、`[a,)`、多段逗号表示 OR；**没有括号的范围（如 `1.2.3`）是 Maven 软约束，按通过处理**（不能按精确版本拒绝，否则大量模组误报）。根据 `mods.toml` 中是否依赖 `forge`/`neoforge` 判定加载器家族；两者都没有时按 `['forge','neoforge']` 通用并加提示；`neoforge.mods.toml` 直接视为 NeoForge。
+  - 旧版 `mcmod.info` 的 `mcversion` 为精确比较；新格式 `fabric.mod.json` 的 `minecraft` 约束若缺失则跳过并提示（不算不兼容）。
+  - 无法识别的 jar/zip（没有 `fabric.mod.json` / `quilt.mod.json` / `mods.toml` / `neoforge.mods.toml` / `mcmod.info` / `pack.mcmeta`）按不兼容处理并给出原因，避免把任意文件当作模组导入。
+  - 强制导入不修改兼容性结论，只在 `local` 元数据中记录 `allowIncompatible: true` 与 `reasons`；启动时启动器在日志/UI 输出警告，但不会阻止启动；真正是否崩溃由游戏/加载器决定。资源包不受“原版配置不能添加模组”的限制；模组在 vanilla 配置下直接拒绝（`LOADER_REQUIRED`）。
+  - 本地条目 `source:'local'`、`project:'local:<modId|baseName>'`、`pinnedVersionId=sha1`，同一 modId 再次导入会被重复检查拦截（`DUPLICATE_REQUIREMENT`）；需先移除旧条目。本地条目在 UI 中隐藏远端“手动覆盖”按钮。

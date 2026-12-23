@@ -18,17 +18,18 @@ To let a player launch Minecraft: Java Edition that they already own, Lumen Laun
 
 The launcher uses its **own self-registered Azure public client application** (Application/client ID). For personal accounts, `login_with_xbox` requires the app registration to be on Mojang's allowlist; this project's own client ID has been submitted for review. No other launcher's client ID is reused.
 
-Other network access is limited to public, official content APIs used to download files the user explicitly requests for their own use: Mojang version metadata and asset/library servers, Fabric Meta/Maven, the Modrinth API, the CurseForge API (only with the user's own API key), the PaperMC Fill API and the Purpur API. **No Minecraft assets or game files are included in this repository.**
+Other network access is limited to public, official content APIs used to download files the user explicitly requests for their own use: Mojang version metadata and asset/library servers, Fabric Meta/Maven (including the Fabric installer), Forge/NeoForge Maven repositories (with BMCLAPI mirror fallback, including a repackaged NeoForge installer pointing at the mirror when the official Maven is unreachable), the Modrinth API, the CurseForge API (only with the user's own API key), the PaperMC Fill API and the Purpur API. **No Minecraft assets or game files are included in this repository.**
 
 ## Features
 
-- **Profiles with readable lockfiles** (`profiles/<id>.json`): Minecraft version, loader (Vanilla / Fabric), mods and resource packs, JVM options, manual overrides.
+- **Profiles with readable lockfiles** (`profiles/<id>.json`): Minecraft version, loader (Vanilla / Fabric / Forge / NeoForge), mods and resource packs, JVM options, manual overrides.
 - **Content-addressed resource library** (`library/objects/<xx>/<hash>`): game client, libraries, assets, mods, resource packs and server jars are stored once by hash; usage counts are display-only and never trigger automatic deletion.
 - **Verified downloads**: SHA1/SHA256/SHA512/MD5 verification depending on the source, retries, and automatic fallback between Mojang's official servers and the BMCLAPI mirror.
 - **Mods & resource packs**: Modrinth (search, versions, required dependencies, release/beta/alpha channels) and CurseForge (requires the user's own `x-api-key`). Naming a project auto-selects the newest matching release version; the selected concrete version is shown and can be overridden manually.
+- **Local mod / resource pack import with compatibility check**: importing a local `.jar`/`.zip` inspects `fabric.mod.json`, `quilt.mod.json` (recognised, unsupported), `META-INF/mods.toml` / `META-INF/neoforge.mods.toml`, legacy `mcmod.info` (Minecraft and loader version ranges) or `pack.mcmeta` (pack formats, using a bundled version-to-format table). Incompatible files are rejected by default and can be **force-imported** after explicit confirmation; the launcher logs a warning at launch and lets the game/loader report real incompatibilities. The file itself is stored in the content-addressed library.
 - **Microsoft account sign-in**: device-code flow, Xbox Live → XSTS → Minecraft token chain, automatic token refresh, multiple accounts. Offline accounts remain available for local testing. Access tokens are redacted from logs.
 - **Game launch**: builds classpath/JVM/game arguments from the version JSON, plans natives directories, selects or downloads a suitable Java runtime, validates the instance before launch and repairs missing/corrupt files from the resource library.
-- **Servers**: creates Paper (Fill v3 API), Purpur or Vanilla server instances in a directory separate from client instances, verifies the downloaded jar, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation.
+- **Servers**: creates Paper (Fill v3 API), Purpur, Fabric, Forge, NeoForge or Vanilla server instances in a directory separate from client instances, verifies downloaded files / installer output, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation. Server instances can be deleted after confirmation (the shared library is never deleted), and Fabric/Forge/NeoForge servers support adding/removing mods (Modrinth, CurseForge with the user's key, or local files with the same compatibility check and force-import flow).
 - **Experimental shared storage** (off by default): hard links / symbolic links into the resource library, gated behind a two-step confirmation with explicit risk text; turning it off restores real file copies.
 - **Directories & themes**: configurable data directory, library directory and per-profile instance directory; dark/light/system themes with five accent colors.
 
@@ -39,8 +40,10 @@ packages/core        @lumen/core — platform-independent launcher core (no Elec
   src/auth           Microsoft device-code OAuth, Xbox Live/XSTS/Minecraft token chain, account store
   src/library        content-addressed resource library, materialization strategies, installer
   src/mojang         version manifest/JSON, rules, asset index, Java runtime
-  src/modrinth, src/curseforge, src/loaders/fabric, src/server, src/launch, src/profile
-  test               110 unit/integration tests (vitest, offline with local mock servers)
+  src/loaders        Fabric, Forge, NeoForge services and LoaderInstallerService (installer client/server flows)
+  src/importer       local mod/resource pack inspection and bundled pack-format table
+  src/modrinth, src/curseforge, src/server (Paper/Purpur/Fabric/Forge/NeoForge/Vanilla, mods, delete), src/launch, src/profile
+  test               128 unit/integration tests (vitest, offline with local mock servers)
 packages/cli         @lumen/cli — command-line interface (Profile / library / Java / account / server)
 packages/desktop     @lumen/desktop — Electron + React desktop UI (Profiles / Servers / Library / Settings)
 docs/                reviewer notes, architecture/build notes, pitfalls, changelog, handoff notes
@@ -54,7 +57,7 @@ Requirements: Node.js ≥ 20, pnpm 12. (Windows is the primary tested platform; 
 ```bash
 pnpm install          # installs dependencies (see .npmrc for the Electron binary mirror)
 pnpm typecheck        # TypeScript type check
-pnpm test             # 110 unit/integration tests, no external network needed
+pnpm test             # 128 unit/integration tests, no external network needed
 pnpm build            # builds CLI and desktop app
 pnpm start            # launches the Electron desktop app
 pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu
@@ -71,7 +74,7 @@ For a personal Microsoft account, a device-code sign-in requires your own Azure 
 
 ## Status and limitations
 
-Work in progress, built for personal learning. Forge/NeoForge loaders, server process management, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
+Work in progress, built for personal learning. Vanilla, Fabric, Forge and NeoForge client loaders are implemented (Forge/NeoForge installer, resolve, install and dry-run launch verified; a real GUI launch with these two loaders is still to be confirmed). Server process start/stop control, Paper/Purpur plugin management, Quilt, server-side shared hard links, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
 
 ## Documentation
 

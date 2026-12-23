@@ -1,11 +1,24 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errorMessage, LauncherError } from '../errors';
+import { inspectImportBytes, type ImportInspection } from '../importer/inspect';
 import type { JobProgress } from '../library/installer';
-import { atomicWriteJson, primaryHash, type ResourceLibrary } from '../library/resourceLibrary';
+import { atomicWriteJson, primaryHash, type EnsureObjectSpec, type ResourceLibrary } from '../library/resourceLibrary';
+import type { FabricService } from '../loaders/fabric';
+import type { ForgeService } from '../loaders/forge';
+import type { LoaderInstallerService } from '../loaders/installer';
+import type { NeoForgeService } from '../loaders/neoforge';
 import { silentLogger, type Logger } from '../logger';
+import type { MojangService } from '../mojang/mojangService';
 import { collectHashes, type Downloader } from '../net/downloader';
-import { slugifyProfileId } from '../profile/schema';
+import type { ProfileResolver } from '../profile/resolver';
+import {
+  normalizeRequirement,
+  slugifyProfileId,
+  type LoaderType,
+  type LockedModFile,
+  type Requirement,
+} from '../profile/schema';
 import type { ServerBuildSummary, ServerProviders, ServerType } from './providers';
 
 export interface ServerJarInfo {
@@ -17,27 +30,43 @@ export interface ServerJarInfo {
   md5?: string;
 }
 
+/** 服务端启动方式：jar 型直接 -jar；args 型（Forge/NeoForge）使用安装器生成的参数文件 */
+export interface ServerLaunchInfo {
+  kind: 'jar' | 'args';
+  jarFile?: string;
+  winArgsFile?: string;
+  unixArgsFile?: string;
+  shimJar?: string;
+}
+
 export interface ServerInstance {
-  formatVersion: 1;
+  formatVersion: 2;
   id: string;
   name: string;
   type: ServerType;
   minecraft: string;
   build: string;
+  /** Fabric/Forge/NeoForge 的加载器版本 */
+  loaderVersion?: string;
   javaMajor?: number;
-  jar: ServerJarInfo;
-  hashes: { primary: string; algo: string };
+  jar?: ServerJarInfo;
+  hashes?: { primary: string; algo: string };
+  launch: ServerLaunchInfo;
+  mods: Requirement[];
+  lockedMods: LockedModFile[];
   eulaAcceptedAt: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type EulaState = 'accepted' | 'declined' | 'missing';
 
 export interface ServerDetails extends ServerInstance {
   dir: string;
-  jarPath: string;
+  jarPath?: string;
   propertiesPath: string;
   eulaPath: string;
+  modsDir: string;
   eulaState: EulaState;
 }
 
@@ -60,6 +89,13 @@ export interface ServerManagerOptions {
   providers: ServerProviders;
   getDownloader: () => Downloader;
   resolveUrls: (url: string) => string[];
+  /** 以下依赖用于模组型服务端（Fabric/Forge/NeoForge）与模组管理；仅经典类型时可省略 */
+  resolver?: ProfileResolver;
+  loaderInstaller?: () => LoaderInstallerService;
+  fabric?: FabricService;
+  forge?: ForgeService;
+  neoforge?: NeoForgeService;
+  mojang?: MojangService;
   logger?: Logger;
 }
 
@@ -109,8 +145,17 @@ export function parseEulaState(content: string | null): EulaState {
   return match[1]!.toLowerCase() === 'true' ? 'accepted' : 'declined';
 }
 
+export function serverTypeSupportsMods(type: ServerType): boolean {
+  return type === 'fabric' || type === 'forge' || type === 'neoforge';
+}
+
+function relativeSlash(dir: string, target: string): string {
+  return path.relative(dir, target).split(path.sep).join('/');
+}
+
 /**
  * 服务端实例管理：实例目录位于 <dataDir>/servers/<id>，与客户端实例（instances/）严格分离。
+ * 支持 Paper / Purpur / Vanilla / Fabric / Forge / NeoForge；Fabric/Forge/NeoForge 可管理模组（Modrinth/CurseForge/本地导入）。
  * 下载后校验哈希，生成 server.properties 与 eula.txt 模板；eula=true 只能由用户显式确认后写入。
  */
 export class ServerManager {
@@ -119,6 +164,12 @@ export class ServerManager {
   private readonly providers: ServerProviders;
   private readonly getDownloader: () => Downloader;
   private readonly resolveUrls: (url: string) => string[];
+  private readonly resolver?: ProfileResolver;
+  private readonly loaderInstaller?: () => LoaderInstallerService;
+  private readonly fabric?: FabricService;
+  private readonly forge?: ForgeService;
+  private readonly neoforge?: NeoForgeService;
+  private readonly mojang?: MojangService;
   private readonly logger: Logger;
 
   constructor(options: ServerManagerOptions) {
@@ -127,6 +178,12 @@ export class ServerManager {
     this.providers = options.providers;
     this.getDownloader = options.getDownloader;
     this.resolveUrls = options.resolveUrls;
+    this.resolver = options.resolver;
+    this.loaderInstaller = options.loaderInstaller;
+    this.fabric = options.fabric;
+    this.forge = options.forge;
+    this.neoforge = options.neoforge;
+    this.mojang = options.mojang;
     this.logger = options.logger ?? silentLogger;
   }
 
@@ -134,11 +191,62 @@ export class ServerManager {
     return path.join(this.dataDir, 'servers');
   }
 
+  private requireResolver(): ProfileResolver {
+    if (!this.resolver) {
+      throw new LauncherError('服务端模组解析器不可用', { code: 'SERVER_LOADER_UNAVAILABLE', suggestion: '请检查启动器初始化。' });
+    }
+    return this.resolver;
+  }
+
+  private requireLoaderDeps(): { installer: LoaderInstallerService; fabric: FabricService; forge: ForgeService; neoforge: NeoForgeService; mojang: MojangService } {
+    if (!this.loaderInstaller || !this.fabric || !this.forge || !this.neoforge || !this.mojang) {
+      throw new LauncherError('加载器服务端支持未初始化', {
+        code: 'SERVER_LOADER_UNAVAILABLE',
+        suggestion: '请检查启动器初始化。',
+      });
+    }
+    return {
+      installer: this.loaderInstaller(),
+      fabric: this.fabric,
+      forge: this.forge,
+      neoforge: this.neoforge,
+      mojang: this.mojang,
+    };
+  }
+
   listVersions(type: ServerType): Promise<string[]> {
+    if (type === 'fabric' || type === 'forge' || type === 'neoforge') {
+      const deps = this.requireLoaderDeps();
+      if (type === 'fabric') return deps.fabric.listGameVersions();
+      if (type === 'forge') return deps.forge.listMcVersions();
+      return deps.neoforge.listMcVersions();
+    }
     return this.providers.listVersions(type);
   }
 
-  listBuilds(type: ServerType, minecraft: string): Promise<ServerBuildSummary[]> {
+  async listBuilds(type: ServerType, minecraft: string): Promise<ServerBuildSummary[]> {
+    if (type === 'fabric') {
+      const deps = this.requireLoaderDeps();
+      const { loaders } = await deps.fabric.listLoaders(minecraft);
+      return loaders.map((loader) => ({ build: loader.version, channel: loader.stable ? 'STABLE' : 'BETA' }));
+    }
+    if (type === 'forge') {
+      const deps = this.requireLoaderDeps();
+      const versions = await deps.forge.listVersions(minecraft);
+      let recommended: string | undefined;
+      try {
+        const promos = await deps.forge.promotions();
+        recommended = promos[`${minecraft}-recommended`];
+      } catch {
+        recommended = undefined;
+      }
+      return versions.map((version) => ({ build: version, channel: version === recommended ? 'RECOMMENDED' : undefined }));
+    }
+    if (type === 'neoforge') {
+      const deps = this.requireLoaderDeps();
+      const versions = await deps.neoforge.versionsForMc(minecraft);
+      return versions.map((version) => ({ build: version, channel: /-/.test(version) ? 'BETA' : 'STABLE' }));
+    }
     return this.providers.listBuilds(type, minecraft);
   }
 
@@ -146,12 +254,23 @@ export class ServerManager {
     return path.join(this.serversRoot, id);
   }
 
+  private metaPath(id: string): string {
+    return path.join(this.serverDir(id), 'server.json');
+  }
+
   private async readInstance(id: string): Promise<ServerInstance> {
-    const metaPath = path.join(this.serverDir(id), 'server.json');
+    const metaPath = this.metaPath(id);
     try {
-      const raw = JSON.parse(await fsp.readFile(metaPath, 'utf8')) as ServerInstance;
+      const raw = JSON.parse(await fsp.readFile(metaPath, 'utf8')) as Partial<ServerInstance> & { formatVersion?: number };
       if (!raw || raw.id !== id) throw new Error('元数据不匹配');
-      return raw;
+      const launch: ServerLaunchInfo = raw.launch ?? (raw.jar ? { kind: 'jar', jarFile: raw.jar.filename } : { kind: 'jar', jarFile: '' });
+      return {
+        ...(raw as ServerInstance),
+        formatVersion: 2,
+        launch,
+        mods: Array.isArray(raw.mods) ? raw.mods : [],
+        lockedMods: Array.isArray(raw.lockedMods) ? raw.lockedMods : [],
+      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new LauncherError(`找不到服务端「${id}」`, {
@@ -179,9 +298,10 @@ export class ServerManager {
     return {
       ...instance,
       dir,
-      jarPath: path.join(dir, instance.jar.filename),
+      jarPath: instance.launch.kind === 'jar' && instance.launch.jarFile ? path.join(dir, instance.launch.jarFile) : undefined,
       propertiesPath: path.join(dir, 'server.properties'),
       eulaPath,
+      modsDir: path.join(dir, 'mods'),
       eulaState: parseEulaState(eulaContent),
     };
   }
@@ -229,6 +349,109 @@ export class ServerManager {
     if (!minecraft) {
       throw new LauncherError('必须指定 Minecraft 版本', { code: 'SERVER_INVALID', suggestion: '请选择要创建服务端的 Minecraft 版本。' });
     }
+    const id = await this.allocateId(name);
+    const dir = this.serverDir(id);
+    await fsp.mkdir(dir, { recursive: true });
+    try {
+      const built = await this.buildServer(input, minecraft, dir, hooks);
+      const propertiesPath = path.join(dir, 'server.properties');
+      const eulaPath = path.join(dir, 'eula.txt');
+      try {
+        await fsp.access(propertiesPath);
+      } catch {
+        await fsp.writeFile(propertiesPath, SERVER_PROPERTIES_TEMPLATE, 'utf8');
+      }
+      await fsp.writeFile(eulaPath, EULA_TEMPLATE, 'utf8');
+      const instance: ServerInstance = {
+        formatVersion: 2,
+        id,
+        name,
+        type: input.type,
+        minecraft,
+        build: built.build,
+        loaderVersion: built.loaderVersion,
+        javaMajor: built.javaMajor,
+        jar: built.jar,
+        hashes: built.hashes,
+        launch: built.launch,
+        mods: [],
+        lockedMods: [],
+        eulaAcceptedAt: null,
+        createdAt: new Date().toISOString(),
+      };
+      await atomicWriteJson(this.metaPath(id), instance);
+      await this.library.saveIndex();
+      const label =
+        built.launch.kind === 'jar' ? built.launch.jarFile : `Forge/NeoForge 参数文件 ${built.launch.winArgsFile ?? ''}`;
+      hooks?.onProgress?.({
+        jobId: hooks.jobId,
+        phase: 'done',
+        label: `服务端「${name}」已创建：${label}，已生成 server.properties 与 eula.txt 模板（未同意 EULA）`,
+        done: 1,
+        total: 1,
+      });
+      return this.toDetails(instance);
+    } catch (error) {
+      // 创建失败时不留下无法识别的半成品目录
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async buildServer(
+    input: CreateServerInput,
+    minecraft: string,
+    dir: string,
+    hooks?: ServerHooks,
+  ): Promise<Pick<ServerInstance, 'build' | 'loaderVersion' | 'javaMajor' | 'jar' | 'hashes' | 'launch'>> {
+    if (input.type === 'fabric' || input.type === 'forge' || input.type === 'neoforge') {
+      const deps = this.requireLoaderDeps();
+      hooks?.onProgress?.({ jobId: hooks.jobId, phase: 'server', label: `解析 ${input.type} ${minecraft} 服务端版本…`, done: 0, total: 1 });
+      const { json: vanilla } = await deps.mojang.getVersionJson(minecraft, { signal: hooks?.signal });
+      const javaMajor = vanilla.javaVersion?.majorVersion;
+      if (input.type === 'fabric') {
+        const loaderVersion = input.build?.trim() || (await deps.fabric.latestStableLoader(minecraft));
+        await deps.fabric.assertCompatible(minecraft, loaderVersion);
+        hooks?.onProgress?.({ jobId: hooks.jobId, phase: 'server', label: `安装 Fabric 服务端 ${loaderVersion}（会下载依赖库，可能需要几分钟）…` });
+        const result = await deps.installer.installFabricServer(minecraft, loaderVersion, dir, hooks);
+        return {
+          build: loaderVersion,
+          loaderVersion,
+          javaMajor,
+          launch: { kind: 'jar', jarFile: path.basename(result.launcherJar) },
+        };
+      }
+      if (input.type === 'forge') {
+        const forgeVersion = input.build?.trim() || (await deps.forge.defaultVersion(minecraft));
+        await deps.forge.assertCompatible(minecraft, forgeVersion);
+        const result = await deps.installer.installForgeServer(minecraft, forgeVersion, dir, hooks);
+        return {
+          build: forgeVersion,
+          loaderVersion: forgeVersion,
+          javaMajor,
+          launch: {
+            kind: 'args',
+            winArgsFile: relativeSlash(dir, result.winArgsFile),
+            unixArgsFile: relativeSlash(dir, result.unixArgsFile),
+            shimJar: relativeSlash(dir, result.shimJar),
+          },
+        };
+      }
+      const neoVersion = input.build?.trim() || (await deps.neoforge.defaultVersion(minecraft));
+      await deps.neoforge.assertCompatible(minecraft, neoVersion);
+      const result = await deps.installer.installNeoForgeServer(minecraft, neoVersion, dir, hooks);
+      return {
+        build: neoVersion,
+        loaderVersion: neoVersion,
+        javaMajor,
+        launch: {
+          kind: 'args',
+          winArgsFile: relativeSlash(dir, result.winArgsFile),
+          unixArgsFile: relativeSlash(dir, result.unixArgsFile),
+        },
+      };
+    }
+
     hooks?.onProgress?.({ jobId: hooks.jobId, phase: 'server', label: `解析 ${input.type} ${minecraft} 服务端版本…`, done: 0, total: 1 });
     const option = await this.providers.resolveBuild(input.type, minecraft, input.build);
     const download = option.download;
@@ -313,30 +536,13 @@ export class ServerManager {
       verified: true,
     });
 
-    const id = await this.allocateId(name);
-    const dir = this.serverDir(id);
-    await fsp.mkdir(dir, { recursive: true });
     // 严格分离：服务端目录只放服务端文件，使用真实副本
     const jarPath = path.join(dir, download.filename);
     const temp = `${jarPath}.part-${process.pid}`;
     await fsp.copyFile(casPath, temp);
     await fsp.rename(temp, jarPath);
 
-    const propertiesPath = path.join(dir, 'server.properties');
-    const eulaPath = path.join(dir, 'eula.txt');
-    try {
-      await fsp.access(propertiesPath);
-    } catch {
-      await fsp.writeFile(propertiesPath, SERVER_PROPERTIES_TEMPLATE, 'utf8');
-    }
-    await fsp.writeFile(eulaPath, EULA_TEMPLATE, 'utf8');
-
-    const instance: ServerInstance = {
-      formatVersion: 1,
-      id,
-      name,
-      type: input.type,
-      minecraft,
+    return {
       build: option.build,
       javaMajor: option.javaMajor,
       jar: {
@@ -348,19 +554,23 @@ export class ServerManager {
         md5: hashes.md5,
       },
       hashes: { primary: primary.hash, algo: primary.algo },
-      eulaAcceptedAt: null,
-      createdAt: new Date().toISOString(),
+      launch: { kind: 'jar', jarFile: download.filename },
     };
-    await atomicWriteJson(path.join(dir, 'server.json'), instance);
-    await this.library.saveIndex();
-    hooks?.onProgress?.({
-      jobId: hooks.jobId,
-      phase: 'done',
-      label: `服务端「${name}」已创建：${download.filename}，已生成 server.properties 与 eula.txt 模板（未同意 EULA）`,
-      done: 1,
-      total: 1,
-    });
-    return this.toDetails(instance);
+  }
+
+  /** 删除服务端实例目录（<dataDir>/servers/<id>）；不会删除资源库中共享的对象。必须显式确认。 */
+  async deleteServer(id: string, confirmation: { confirmed?: boolean }): Promise<{ id: string }> {
+    if (!confirmation || confirmation.confirmed !== true) {
+      throw new LauncherError('删除服务端需要显式确认', {
+        code: 'DELETE_CONFIRMATION_REQUIRED',
+        suggestion: '请确认要删除该服务端实例目录（包括世界存档、配置与已安装的模组/库文件）。资源库中的共享对象不会被删除。',
+      });
+    }
+    await this.readInstance(id);
+    const dir = this.serverDir(id);
+    await fsp.rm(dir, { recursive: true, force: true });
+    this.logger.info(`已删除服务端实例目录：${dir}`);
+    return { id };
   }
 
   /**
@@ -378,12 +588,275 @@ export class ServerManager {
     const timestamp = new Date().toISOString();
     await fsp.writeFile(path.join(dir, 'eula.txt'), eulaAcceptedContent(timestamp), 'utf8');
     const updated: ServerInstance = { ...instance, eulaAcceptedAt: timestamp };
-    await atomicWriteJson(path.join(dir, 'server.json'), updated);
+    await atomicWriteJson(this.metaPath(id), updated);
     return this.toDetails(updated);
+  }
+
+  private assertModSupport(type: ServerType): asserts type is 'fabric' | 'forge' | 'neoforge' {
+    if (!serverTypeSupportsMods(type)) {
+      throw new LauncherError(`${type} 服务端不支持模组`, {
+        code: 'SERVER_NO_MODS',
+        suggestion:
+          type === 'vanilla'
+            ? '原版服务端不支持模组；如需使用模组，请创建 Fabric / Forge / NeoForge 服务端。'
+            : 'Paper/Purpur 使用插件而不是模组；如需模组，请创建 Fabric / Forge / NeoForge 服务端。',
+      });
+    }
+  }
+
+  private async inspectModFile(instance: ServerInstance, filePath: string): Promise<{ bytes: Buffer; filename: string; inspection: ImportInspection }> {
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(filePath);
+    } catch (error) {
+      throw new LauncherError(`无法读取文件：${filePath}（${errorMessage(error)}）`, {
+        code: 'IMPORT_FILE_NOT_FOUND',
+        suggestion: '请确认文件路径存在且可读取。',
+        cause: error,
+      });
+    }
+    const filename = path.basename(filePath);
+    const inspection = inspectImportBytes(bytes, filename, 'mod', {
+      minecraft: instance.minecraft,
+      loader: { type: instance.type as LoaderType, version: instance.loaderVersion ?? instance.build },
+    });
+    return { bytes, filename, inspection };
+  }
+
+  /** 只做本地模组的版本/加载器兼容性检查，不写入任何内容 */
+  async inspectServerMod(id: string, filePath: string): Promise<ImportInspection> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    return (await this.inspectModFile(instance, filePath)).inspection;
+  }
+
+  /** 从本地文件导入模组到服务端；不兼容时必须显式 force=true（启动时若确实不匹配由游戏报错） */
+  async importServerMod(
+    id: string,
+    filePath: string,
+    options?: { force?: boolean } & ServerHooks,
+  ): Promise<{ server: ServerDetails; inspection: ImportInspection }> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    const { bytes, filename, inspection } = await this.inspectModFile(instance, filePath);
+    if (!inspection.compatible && !options?.force) {
+      throw new LauncherError(`无法导入「${filename}」：${inspection.reasons.join('；') || '文件与当前服务端不兼容'}`, {
+        code: 'IMPORT_INCOMPATIBLE',
+        suggestion:
+          '可确认后选择“强制导入”（服务端启动时若确实不匹配将由游戏/加载器报错）；或更换匹配当前 Minecraft 版本与加载器的文件，或调整服务端版本后重试。',
+        details: { reasons: inspection.reasons, inspection },
+      });
+    }
+    await this.library.addBuffer(bytes, { kind: 'mod', name: filename, source: 'local' });
+    await this.library.saveIndex();
+    const baseName = filename.replace(/\.[^.]+$/, '') || filename;
+    const requirement: Partial<Requirement> = {
+      source: 'local',
+      project: `local:${inspection.modId ?? baseName}`,
+      title: inspection.name ?? filename,
+      mode: 'pinned',
+      pinnedVersionId: inspection.sha1,
+      pinnedVersionNumber: inspection.version ?? 'local',
+      local: {
+        filename,
+        sha1: inspection.sha1,
+        sha512: inspection.sha512,
+        size: inspection.size,
+        format: inspection.format,
+        modId: inspection.modId,
+        version: inspection.version,
+        allowIncompatible: !inspection.compatible,
+        reasons: inspection.reasons,
+      },
+    };
+    const server = await this.addServerMod(id, requirement, options);
+    return { server, inspection };
+  }
+
+  /** 添加模组（Modrinth / CurseForge / local）并物化到 <serverDir>/mods */
+  async addServerMod(id: string, input: Partial<Requirement>, hooks?: ServerHooks): Promise<ServerDetails> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    const resolver = this.requireResolver();
+    const requirement = normalizeRequirement(input, 'mod');
+    const duplicate = instance.mods.some((item) => {
+      if (item.source !== requirement.source) return false;
+      const a = (item.projectId ?? item.project).toLowerCase();
+      const b = (requirement.projectId ?? requirement.project).toLowerCase();
+      return a === b || item.project.toLowerCase() === requirement.project.toLowerCase();
+    });
+    if (duplicate) {
+      throw new LauncherError(`「${requirement.title ?? requirement.project}」已经在服务端模组列表中`, {
+        code: 'DUPLICATE_REQUIREMENT',
+        suggestion: '如需更换版本，请先移除该模组再重新添加。',
+      });
+    }
+    const newMods = [...instance.mods, requirement];
+    hooks?.onProgress?.({ jobId: hooks.jobId, phase: 'mods', label: `解析服务端模组：${requirement.title ?? requirement.project}…` });
+    const locked = await resolver.resolveModRequirements(newMods, 'mod', instance.minecraft, instance.type as LoaderType, {
+      signal: hooks?.signal,
+    });
+    const prevFiles = new Set(instance.lockedMods.map((m) => path.basename(m.filename)));
+    const nextFiles = new Set(locked.map((m) => path.basename(m.filename)));
+    const removed = [...prevFiles].filter((file) => !nextFiles.has(file));
+    const updated: ServerInstance = {
+      ...instance,
+      mods: newMods,
+      lockedMods: locked,
+      updatedAt: new Date().toISOString(),
+    };
+    await atomicWriteJson(this.metaPath(id), updated);
+    await this.syncModFiles(this.serverDir(id), locked, hooks, removed);
+    return this.toDetails(updated);
+  }
+
+  /** 移除服务端模组（按需求列表索引），并清理不再需要的模组文件 */
+  async removeServerMod(id: string, index: number, hooks?: ServerHooks): Promise<ServerDetails> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    if (index < 0 || index >= instance.mods.length) {
+      throw new LauncherError('要移除的模组不存在', { code: 'REQUIREMENT_NOT_FOUND', suggestion: '请刷新服务端列表后重试。' });
+    }
+    const resolver = this.requireResolver();
+    const newMods = instance.mods.filter((_, i) => i !== index);
+    const locked =
+      newMods.length > 0
+        ? await resolver.resolveModRequirements(newMods, 'mod', instance.minecraft, instance.type as LoaderType, { signal: hooks?.signal })
+        : [];
+    const prevFiles = new Set(instance.lockedMods.map((m) => path.basename(m.filename)));
+    const nextFiles = new Set(locked.map((m) => path.basename(m.filename)));
+    const removed = [...prevFiles].filter((file) => !nextFiles.has(file));
+    const updated: ServerInstance = {
+      ...instance,
+      mods: newMods,
+      lockedMods: locked,
+      updatedAt: new Date().toISOString(),
+    };
+    await atomicWriteJson(this.metaPath(id), updated);
+    await this.syncModFiles(this.serverDir(id), locked, hooks, removed);
+    return this.toDetails(updated);
+  }
+
+  /** 按当前模组列表重新下载/物化模组文件（例如手动删除了 mods 目录后修复） */
+  async installServerMods(id: string, hooks?: ServerHooks): Promise<ServerDetails> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    await this.syncModFiles(this.serverDir(id), instance.lockedMods, hooks);
+    return this.toDetails(instance);
+  }
+
+  private async syncModFiles(dir: string, locked: LockedModFile[], hooks?: ServerHooks, removed: string[] = []): Promise<void> {
+    const modsDir = path.join(dir, 'mods');
+    await fsp.mkdir(modsDir, { recursive: true });
+    const total = locked.length;
+    let index = 0;
+    for (const mod of locked) {
+      index += 1;
+      const filename = path.basename(mod.filename);
+      if (filename !== mod.filename || filename.includes('..')) {
+        throw new LauncherError(`模组文件名不安全：${mod.filename}`, { code: 'IMPORT_INVALID', suggestion: '请更换该模组来源。' });
+      }
+      const target = path.join(modsDir, filename);
+      const hashes = { sha1: mod.sha1, sha512: mod.sha512, md5: mod.md5 };
+      const primary = primaryHash(hashes);
+      if (!primary) {
+        throw new LauncherError(`服务端模组缺少校验哈希：${filename}`, {
+          code: 'MISSING_HASH',
+          suggestion: `请移除并重新添加「${mod.title ?? mod.project}」。`,
+        });
+      }
+      if (mod.source === 'local') {
+        if (!(await this.library.hasObject(primary.hash, mod.size))) {
+          throw new LauncherError(`本地模组文件不在资源库中：${filename}`, {
+            code: 'LOCAL_FILE_MISSING',
+            suggestion: '请移除该模组后重新导入本地文件。',
+          });
+        }
+      } else {
+        const spec: EnsureObjectSpec = {
+          ...hashes,
+          kind: 'mod',
+          name: filename,
+          source: mod.source,
+          url: mod.url,
+          size: mod.size,
+          urls: mod.url ? this.resolveUrls(mod.url) : [],
+        };
+        if (!mod.url) {
+          throw new LauncherError(`服务端模组缺少下载地址：${filename}`, {
+            code: 'MISSING_URL',
+            suggestion: `请移除并重新添加「${mod.title ?? mod.project}」。`,
+          });
+        }
+        const downloader = this.getDownloader();
+        let bytes = 0;
+        const bytesTotal = mod.size ?? 0;
+        await downloader.downloadOne(
+          {
+            id: `mod:${mod.project}`,
+            urls: spec.urls,
+            destPath: this.library.objectPath(primary.hash),
+            sha1: mod.sha1,
+            sha256: undefined,
+            sha512: mod.sha512,
+            md5: mod.md5,
+            size: mod.size,
+            label: filename,
+          },
+          {
+            signal: hooks?.signal,
+            onBytes: (delta) => {
+              bytes += delta;
+              hooks?.onProgress?.({
+                jobId: hooks.jobId,
+                phase: 'mods',
+                label: `下载服务端模组 ${filename}（${index}/${total}）`,
+                bytesDone: bytes,
+                bytesTotal: Math.max(bytesTotal, bytes),
+              });
+            },
+          },
+        );
+        const stat = await this.library.statObject(primary.hash);
+        await this.library.registerObject({
+          hash: primary.hash,
+          algo: primary.algo,
+          size: stat.size,
+          kind: 'mod',
+          name: filename,
+          source: mod.source,
+          url: mod.url,
+          verified: true,
+        });
+      }
+      const casPath = this.library.objectPath(primary.hash);
+      const temp = `${target}.part-${process.pid}`;
+      await fsp.copyFile(casPath, temp);
+      await fsp.rename(temp, target);
+      hooks?.onProgress?.({
+        jobId: hooks.jobId,
+        phase: 'mods',
+        label: `服务端模组 ${filename} 已就绪（${index}/${total}）`,
+        done: index,
+        total,
+      });
+    }
+    // 只清理之前由启动器物化的、现已不再需要的模组文件，不触碰用户手动放入的其它文件
+    for (const file of removed) {
+      const clean = path.basename(file);
+      if (!clean || clean !== file) continue;
+      await fsp.rm(path.join(modsDir, clean), { force: true }).catch(() => undefined);
+    }
+    await this.library.saveIndex();
   }
 
   /** 供界面展示的服务端启动命令提示（不自动启动服务端） */
   launchHint(details: ServerDetails, memoryMb = 2048): string {
-    return `java -Xms${Math.min(512, memoryMb)}M -Xmx${memoryMb}M -jar ${details.jar.filename} nogui`;
+    const mem = `-Xms${Math.min(512, memoryMb)}M -Xmx${memoryMb}M`;
+    if (details.launch.kind === 'args') {
+      const argsFile = process.platform === 'win32' ? details.launch.winArgsFile : details.launch.unixArgsFile;
+      return `java ${mem} @user_jvm_args.txt @${argsFile} nogui`;
+    }
+    return `java ${mem} -jar ${details.launch.jarFile} nogui`;
   }
 }

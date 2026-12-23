@@ -16,11 +16,12 @@ import {
   type LoaderType,
   type MirrorId,
   type Profile,
+  type Requirement,
   type ServerType,
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -41,7 +42,7 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       java-path / auto-download-java / username / account-type / ms-client-id / theme / accent /
       library-dir / min-memory / max-memory / concurrency）
   profile list
-  profile create --name <名称> --mc <版本> [--loader vanilla|fabric] [--loader-version <版本>] [--id <ID>]
+  profile create --name <名称> --mc <版本> [--loader vanilla|fabric|forge|neoforge] [--loader-version <版本>] [--id <ID>]
   profile show <id>
   profile update <id> [--name] [--mc] [--loader] [--loader-version] [--strategy copy|shared]
                      [--min-memory N] [--max-memory N] [--extra-arg ARG]... [--width W --height H]
@@ -49,6 +50,8 @@ const HELP = `Lumen Launcher CLI ${VERSION}
                      [--instance-dir <目录> | --reset-instance-dir]
   profile add-mod <id> <项目名> [--kind mod|resourcepack] [--source modrinth|curseforge]
                      [--channel release|beta|alpha] [--version-id <版本ID> --version-number <显示名>]
+  profile import <id> <本地文件> [--kind mod|resourcepack] [--force]
+      导入本地模组/资源包；会检查 MC 版本/加载器/资源包格式，不匹配时默认拒绝，--force 强制导入
   profile remove-mod <id> <序号|项目名> [--kind mod|resourcepack]
   profile resolve <id>
   profile install <id> [--force-resolve]
@@ -64,10 +67,17 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   account refresh [账号]
   account remove <账号ID|UUID|玩家名>
   account status
-  server versions <paper|purpur|vanilla> [--limit N]
-  server builds <paper|purpur> <MC版本>
-  server create --name <名称> --type <paper|purpur|vanilla> --mc <版本> [--build <构建号>]
+  server versions <paper|purpur|fabric|forge|neoforge|vanilla> [--limit N]
+  server builds <paper|purpur|fabric|forge|neoforge> <MC版本>
+  server create --name <名称> --type <paper|purpur|fabric|forge|neoforge|vanilla> --mc <版本> [--build <构建/加载器版本>]
   server list
+  server mods <id>
+  server add-mod <id> <项目名> [--source modrinth|curseforge] [--channel release|beta|alpha]
+  server import-mod <id> <本地文件> [--force]
+  server remove-mod <id> <序号|项目名>
+      服务端模组（仅 Fabric / Forge / NeoForge 服务端支持；本地导入会检查版本，不匹配需 --force）
+  server delete <id> --yes
+      删除服务端实例目录（包括世界存档、配置与已安装文件；不会删除资源库中的共享对象）
   server accept-eula <id> --yes
       显式同意 Minecraft EULA 并写入 eula=true（必须携带 --yes 表示你已阅读并同意）
 `;
@@ -457,6 +467,46 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === 'import') {
+    const args = parseArgs(rest, { booleans: ['force'] });
+    const id = args.positional[0];
+    const file = args.positional[1];
+    if (!id || !file) throw new CliError('用法：profile import <id> <本地文件> [--kind mod|resourcepack] [--force]');
+    const kind = (str(args, 'kind') ?? 'mod') as 'mod' | 'resourcepack';
+    if (kind !== 'mod' && kind !== 'resourcepack') throw new CliError('--kind 只能是 mod 或 resourcepack');
+    const filePath = nodePath.resolve(file);
+    try {
+      const preview = await ctx.inspectImport(id, kind, filePath);
+      const i = preview.inspection;
+      console.log(`文件：${i.filename}（${(i.size / 1024).toFixed(1)} KB，sha1=${i.sha1.slice(0, 12)}…）`);
+      console.log(`类型：${kind === 'mod' ? '模组' : '资源包'} · 识别格式：${i.format}${i.modId ? ` · modId=${i.modId}` : ''}${i.version ? ` · 版本=${i.version}` : ''}`);
+      if (i.mcConstraint) console.log(`声明的 Minecraft 版本约束：${i.mcConstraint}`);
+      if (i.loaderConstraint) console.log(`声明的加载器版本约束：${i.loaderConstraint}`);
+      if (i.packFormat !== undefined) {
+        console.log(`资源包格式：${i.packFormat}${i.supportedFormats && i.supportedFormats.min !== i.supportedFormats.max ? `（支持 ${i.supportedFormats.min}–${i.supportedFormats.max}）` : ''}`);
+      }
+      for (const note of i.notes) console.log(`提示：${note}`);
+      if (i.compatible) {
+        console.log('版本检查：兼容当前配置');
+      } else {
+        console.log('版本检查：不兼容当前配置');
+        for (const reason of i.reasons) console.log(`  - ${reason}`);
+        if (!bool(args, 'force')) {
+          console.log('未指定 --force，未导入。确认要强制导入请重新运行并加 --force（启动时若确实不匹配将由游戏/加载器报错）。');
+          return;
+        }
+        console.log('已指定 --force：将强制导入（不兼容文件在启动时若确实不匹配会由游戏/加载器报错）。');
+      }
+      const result = await ctx.importLocalFile(id, kind, filePath, { force: bool(args, 'force'), onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(i.compatible ? '导入成功。' : '已强制导入（不兼容文件）。');
+      printLockSummary(result.profile);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
   if (sub === 'remove-mod') {
     const args = parseArgs(rest);
     const id = args.positional[0];
@@ -730,10 +780,12 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
   const sub = argv[0];
   const rest = argv.slice(1);
   const printer = new ProgressPrinter();
+  const supportedTypes = ['paper', 'purpur', 'fabric', 'forge', 'neoforge', 'vanilla'];
   if (sub === 'versions') {
     const args = parseArgs(rest);
     const type = (args.positional[0] ?? 'paper') as ServerType;
     const limit = intOpt(args, 'limit') ?? 15;
+    if (!supportedTypes.includes(type)) throw new CliError('服务端类型只能是 paper、purpur、fabric、forge、neoforge 或 vanilla');
     const versions = await ctx.serverVersions(type);
     console.log(`${type} 支持的版本（前 ${Math.min(limit, versions.length)} / 共 ${versions.length} 个）：`);
     for (const v of versions.slice(0, limit)) console.log(`  ${v}`);
@@ -742,15 +794,21 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
   if (sub === 'builds') {
     const type = rest[0] as ServerType;
     const mc = rest[1];
-    if (!type || !mc) throw new CliError('用法：server builds <paper|purpur> <MC版本>');
+    if (!type || !mc) throw new CliError('用法：server builds <paper|purpur|fabric|forge|neoforge> <MC版本>');
+    if (!supportedTypes.includes(type)) throw new CliError('服务端类型只能是 paper、purpur、fabric、forge、neoforge 或 vanilla');
+    if (type === 'vanilla') {
+      console.log('vanilla 没有构建号（直接使用 Mojang 官方服务端 jar）。');
+      return;
+    }
     const builds = await ctx.serverBuilds(type, mc);
-    for (const b of builds.slice(0, 20)) console.log(`  #${b.build}${b.channel ? ` (${b.channel})` : ''}`);
+    if (builds.length === 0) console.log(`（${type} 没有适用于 MC ${mc} 的构建）`);
+    for (const b of builds.slice(0, 30)) console.log(`  ${b.build}${b.channel ? ` (${b.channel})` : ''}`);
     return;
   }
   if (sub === 'create') {
     const args = parseArgs(rest);
     const type = requiredStr(args, 'type') as ServerType;
-    if (!['paper', 'purpur', 'vanilla'].includes(type)) throw new CliError('--type 只能是 paper、purpur 或 vanilla');
+    if (!supportedTypes.includes(type)) throw new CliError('--type 只能是 paper、purpur、fabric、forge、neoforge 或 vanilla');
     try {
       const details = await ctx.createServer(
         { name: requiredStr(args, 'name'), type, minecraft: requiredStr(args, 'mc'), build: str(args, 'build') },
@@ -758,9 +816,16 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
       );
       printer.finish();
       console.log(`已创建服务端「${details.name}」（${details.id}）`);
-      console.log(`  类型：${details.type} · MC ${details.minecraft} · 构建 ${details.build}${details.javaMajor ? ` · 需要 Java ${details.javaMajor}+` : ''}`);
+      console.log(`  类型：${details.type} · MC ${details.minecraft} · ${details.loaderVersion ? `加载器 ${details.loaderVersion}` : `构建 ${details.build}`}${details.javaMajor ? ` · 需要 Java ${details.javaMajor}+` : ''}`);
       console.log(`  目录：${details.dir}`);
-      console.log(`  Jar：${details.jar.filename}（${details.hashes.algo}=${details.hashes.primary.slice(0, 12)}…）`);
+      if (details.launch.kind === 'jar') {
+        console.log(`  Jar：${details.launch.jarFile}（${details.hashes ? `${details.hashes.algo}=${details.hashes.primary.slice(0, 12)}…` : '由安装器生成'}）`);
+      } else {
+        console.log(`  启动参数：@${details.launch.winArgsFile}（Windows）/ @${details.launch.unixArgsFile}（Linux/macOS）`);
+      }
+      if (details.type === 'fabric' || details.type === 'forge' || details.type === 'neoforge') {
+        console.log('  支持模组：lumen server add-mod / import-mod（Modrinth、CurseForge 或本地文件）');
+      }
       console.log(`  server.properties 与 eula.txt 模板已生成。EULA 当前状态：${details.eulaState === 'declined' ? '未同意（eula=false）' : details.eulaState}`);
       console.log('  本启动器不会代替你同意 EULA。阅读 https://aka.ms/MinecraftEULA 后，可运行：');
       console.log(`    lumen server accept-eula ${details.id} --yes`);
@@ -774,7 +839,121 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     const list = await ctx.listServers();
     if (list.length === 0) console.log('（还没有服务端实例，使用 server create 创建）');
     for (const s of list) {
-      console.log(`${s.id.padEnd(20)} ${s.name} · ${s.type} ${s.minecraft} #${s.build} · EULA: ${s.eulaState} · ${s.dir}`);
+      const ver = s.loaderVersion ?? `#${s.build}`;
+      const mods = s.lockedMods.length > 0 ? ` · 模组 ${s.mods.length}（已安装 ${s.lockedMods.length}）` : '';
+      console.log(`${s.id.padEnd(20)} ${s.name} · ${s.type} ${s.minecraft} ${ver}${mods} · EULA: ${s.eulaState} · ${s.dir}`);
+    }
+    return;
+  }
+  if (sub === 'delete') {
+    const args = parseArgs(rest, { booleans: ['yes'] });
+    const id = args.positional[0];
+    if (!id) throw new CliError('用法：server delete <id> --yes');
+    const details = await ctx.getServer(id);
+    if (!bool(args, 'yes')) {
+      throw new LauncherError('尚未确认删除服务端实例', {
+        code: 'DELETE_CONFIRMATION_REQUIRED',
+        suggestion: `将删除目录 ${details.dir}（包括世界存档、配置、已安装的库与模组文件）。确认后请重新运行并携带 --yes。资源库中的共享对象不会被删除。`,
+      });
+    }
+    await ctx.deleteServer(id, { confirmed: true });
+    console.log(`已删除服务端「${details.name}」（${id}）：${details.dir}`);
+    console.log('资源库（library/objects）中的共享对象未被删除。');
+    return;
+  }
+  if (sub === 'mods') {
+    const id = rest[0];
+    if (!id) throw new CliError('用法：server mods <id>');
+    const details = await ctx.getServer(id);
+    if (details.mods.length === 0) {
+      console.log(`服务端「${details.name}」还没有声明任何模组。`);
+    } else {
+      console.log(`服务端「${details.name}」的模组需求（${details.mods.length} 个，已锁定 ${details.lockedMods.length} 个文件）：`);
+      details.mods.forEach((m, i) => {
+        const localMark = m.source === 'local' ? (m.local?.allowIncompatible ? ' [本地导入·强制]' : ' [本地导入]') : '';
+        const shownVer = m.local?.version ?? m.pinnedVersionNumber;
+        console.log(`  [${i + 1}] ${m.title ?? m.project}（${m.source}${shownVer ? ` ${shownVer}` : ''}）${localMark}`);
+      });
+      for (const locked of details.lockedMods) {
+        console.log(`    - ${locked.filename}（${locked.title} ${locked.versionNumber}${locked.dependencyOf ? `，依赖自 ${locked.dependencyOf}` : ''}）`);
+      }
+    }
+    return;
+  }
+  if (sub === 'add-mod') {
+    const args = parseArgs(rest);
+    const id = args.positional[0];
+    const target = args.positional[1];
+    if (!id || !target) throw new CliError('用法：server add-mod <id> <项目名> [--source modrinth|curseforge] [--channel release|beta|alpha]');
+    const source = str(args, 'source') ?? 'modrinth';
+    if (source !== 'modrinth' && source !== 'curseforge') throw new CliError('--source 只能是 modrinth 或 curseforge（本地文件请用 server import-mod）');
+    const channel = str(args, 'channel');
+    if (channel && !['release', 'beta', 'alpha'].includes(channel)) throw new CliError('--channel 只能是 release、beta 或 alpha');
+    const input: Partial<Requirement> = { source, project: target, ...(channel ? { channel: channel as Requirement['channel'] } : {}) };
+    try {
+      const updated = await ctx.addServerMod(id, input, { onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(`已为服务端「${updated.name}」添加模组（需求 ${updated.mods.length} 个，已安装 ${updated.lockedMods.length} 个文件）：`);
+      for (const locked of updated.lockedMods) console.log(`  - ${locked.filename}（${locked.title} ${locked.versionNumber}）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'remove-mod') {
+    const args = parseArgs(rest);
+    const id = args.positional[0];
+    const target = args.positional[1];
+    if (!id || target === undefined) throw new CliError('用法：server remove-mod <id> <序号|项目名>');
+    const details = await ctx.getServer(id);
+    let index = details.mods.findIndex((m) => m.project.toLowerCase() === target.toLowerCase() || m.title?.toLowerCase() === target.toLowerCase());
+    if (index < 0 && /^\d+$/.test(target)) {
+      const num = Number(target);
+      index = num >= 1 && num <= details.mods.length ? num - 1 : -1;
+    }
+    if (index < 0) throw new CliError(`未找到要移除的服务端模组：${target}（可用 lumen server mods ${id} 查看序号）`);
+    try {
+      const updated = await ctx.removeServerMod(id, index, { onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(`已移除服务端模组；当前已安装 ${updated.lockedMods.length} 个文件。`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'import-mod') {
+    const args = parseArgs(rest, { booleans: ['force'] });
+    const id = args.positional[0];
+    const file = args.positional[1];
+    if (!id || !file) throw new CliError('用法：server import-mod <id> <本地文件> [--force]');
+    const filePath = nodePath.resolve(file);
+    try {
+      const i = await ctx.inspectServerMod(id, filePath);
+      console.log(`文件：${i.filename}（${(i.size / 1024).toFixed(1)} KB，sha1=${i.sha1.slice(0, 12)}…）`);
+      console.log(`类型：模组 · 识别格式：${i.format}${i.modId ? ` · modId=${i.modId}` : ''}${i.version ? ` · 版本=${i.version}` : ''}`);
+      if (i.mcConstraint) console.log(`声明的 Minecraft 版本约束：${i.mcConstraint}`);
+      if (i.loaderConstraint) console.log(`声明的加载器版本约束：${i.loaderConstraint}`);
+      for (const note of i.notes) console.log(`提示：${note}`);
+      if (i.compatible) {
+        console.log('版本检查：兼容当前服务端');
+      } else {
+        console.log('版本检查：不兼容当前服务端');
+        for (const reason of i.reasons) console.log(`  - ${reason}`);
+        if (!bool(args, 'force')) {
+          console.log('未指定 --force，未导入。确认要强制导入请重新运行并加 --force（服务端启动时若确实不匹配将由游戏/加载器报错）。');
+          return;
+        }
+        console.log('已指定 --force：将强制导入（不兼容文件在服务端启动时若确实不匹配会由游戏/加载器报错）。');
+      }
+      const result = await ctx.importServerMod(id, filePath, { force: bool(args, 'force'), onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(i.compatible ? '导入成功。' : '已强制导入（不兼容文件）。');
+      for (const locked of result.server.lockedMods) console.log(`  - ${locked.filename}（${locked.title} ${locked.versionNumber}）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
     }
     return;
   }

@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.3.0';
+const APP_VERSION = '0.4.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -155,6 +155,24 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         title: typeof params.title === 'string' ? params.title : '选择文件夹',
         defaultPath: typeof params.defaultPath === 'string' ? params.defaultPath : undefined,
         properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[],
+      };
+      const result = mainWindow ? await dialog.showOpenDialog(mainWindow, dialogOptions) : await dialog.showOpenDialog(dialogOptions);
+      if (result.canceled || result.filePaths.length === 0) return null;
+      return result.filePaths[0]!;
+    }
+    case 'dialog.pickFile': {
+      const rawFilters = Array.isArray(params.filters) ? (params.filters as { name?: unknown; extensions?: unknown }[]) : [];
+      const filters = rawFilters
+        .filter((f) => Array.isArray(f?.extensions))
+        .map((f) => ({
+          name: typeof f.name === 'string' ? f.name : '文件',
+          extensions: (f.extensions as unknown[]).filter((e): e is string => typeof e === 'string'),
+        }));
+      const dialogOptions = {
+        title: typeof params.title === 'string' ? params.title : '选择文件',
+        defaultPath: typeof params.defaultPath === 'string' ? params.defaultPath : undefined,
+        properties: ['openFile'] as 'openFile'[],
+        filters: filters.length > 0 ? filters : undefined,
       };
       const result = mainWindow ? await dialog.showOpenDialog(mainWindow, dialogOptions) : await dialog.showOpenDialog(dialogOptions);
       if (result.canceled || result.filePaths.length === 0) return null;
@@ -381,6 +399,58 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
     case 'servers.acceptEula': {
       const id = asString(params.id, 'id');
       return context.acceptServerEula(id, { confirmed: params.confirmed === true });
+    }
+    case 'servers.delete': {
+      const id = asString(params.id, 'id');
+      return context.deleteServer(id, { confirmed: params.confirmed === true });
+    }
+    case 'servers.addMod': {
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.addServerMod(id, params.input as never, { jobId, onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }) });
+    }
+    case 'servers.removeMod': {
+      const id = asString(params.id, 'id');
+      const index = typeof params.index === 'number' ? params.index : Number(params.index);
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.removeServerMod(id, index, { jobId, onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }) });
+    }
+    case 'servers.inspectMod': {
+      const id = asString(params.id, 'id');
+      return context.inspectServerMod(id, asString(params.filePath, 'filePath'));
+    }
+    case 'servers.importMod': {
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importServerMod(id, asString(params.filePath, 'filePath'), {
+        force: params.force === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'servers.installMods': {
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.installServerMods(id, { jobId, onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }) });
+    }
+    case 'loaders.versions': {
+      const type = params.type;
+      if (type !== 'fabric' && type !== 'forge' && type !== 'neoforge') throw new Error('参数 type 必须是 fabric、forge 或 neoforge');
+      return context.listLoaderVersions(type, asString(params.minecraft, 'minecraft'));
+    }
+    case 'profiles.inspectImport': {
+      const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
+      return context.inspectImport(asString(params.id, 'id'), kind, asString(params.filePath, 'filePath'));
+    }
+    case 'profiles.importFile': {
+      const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importLocalFile(id, kind, asString(params.filePath, 'filePath'), {
+        force: params.force === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
     }
     case 'library.stats':
       return context.libraryStats();

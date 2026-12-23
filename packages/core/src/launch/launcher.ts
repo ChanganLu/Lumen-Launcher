@@ -8,6 +8,8 @@ import { errorMessage, LauncherError } from '../errors';
 import type { Installer, JobHooks, JobProgress } from '../library/installer';
 import type { ResourceLibrary } from '../library/resourceLibrary';
 import type { FabricService } from '../loaders/fabric';
+import type { ForgeService } from '../loaders/forge';
+import type { NeoForgeService } from '../loaders/neoforge';
 import { silentLogger, type Logger } from '../logger';
 import type { ProfileStore } from '../profile/profileStore';
 import type { Profile, Requirement } from '../profile/schema';
@@ -121,6 +123,8 @@ export interface GameLauncherOptions {
   store: ProfileStore;
   installer: Installer;
   fabric: FabricService;
+  forge: ForgeService;
+  neoforge: NeoForgeService;
   javaService: JavaService;
   config: () => LauncherConfig;
   platform: PlatformInfo;
@@ -140,6 +144,8 @@ export class GameLauncher {
   private readonly store: ProfileStore;
   private readonly installer: Installer;
   private readonly fabric: FabricService;
+  private readonly forge: ForgeService;
+  private readonly neoforge: NeoForgeService;
   private readonly javaService: JavaService;
   private readonly config: () => LauncherConfig;
   private readonly platform: PlatformInfo;
@@ -155,6 +161,8 @@ export class GameLauncher {
     this.store = options.store;
     this.installer = options.installer;
     this.fabric = options.fabric;
+    this.forge = options.forge;
+    this.neoforge = options.neoforge;
     this.javaService = options.javaService;
     this.config = options.config;
     this.platform = options.platform;
@@ -264,6 +272,12 @@ export class GameLauncher {
     const minMemoryMb = profile.java.minMemoryMb ?? config.java.defaultMinMemoryMb;
     const maxMemoryMb = Math.max(profile.java.maxMemoryMb ?? config.java.defaultMaxMemoryMb, minMemoryMb);
     // 账号：离线账号或 Microsoft 正版账号（由 AuthService 解析，必要时刷新访问令牌）
+    for (const item of [...lock.mods, ...lock.resourcepacks]) {
+      if (item.source === 'local' && item.local?.allowIncompatible) {
+        const reasonText = item.local.reasons && item.local.reasons.length > 0 ? `（${item.local.reasons.join('；')}）` : '';
+        log(`[Lumen] 警告：${item.title}（${item.filename}）是强制导入的不兼容文件${reasonText}，如果游戏/加载器因此报错，请移除或更换该文件。`);
+      }
+    }
     emitState('preparing', { message: '准备账号凭据…' });
     const resolvedAuth = await this.resolveAuth();
     const auth: AuthInfo = resolvedAuth.auth;
@@ -436,6 +450,22 @@ export class GameLauncher {
         });
       }
       await this.fabric.assertCompatible(lock.minecraft.version, lock.loader.version);
+    } else if (profile.loader.type === 'forge') {
+      if (!lock.loader.version) {
+        throw new LauncherError('Forge 配置缺少加载器版本', {
+          code: 'LOADER_INCOMPATIBLE',
+          suggestion: '请重新解析配置并选择 Forge 加载器版本。',
+        });
+      }
+      await this.forge.assertCompatible(lock.minecraft.version, lock.loader.version);
+    } else if (profile.loader.type === 'neoforge') {
+      if (!lock.loader.version) {
+        throw new LauncherError('NeoForge 配置缺少加载器版本', {
+          code: 'LOADER_INCOMPATIBLE',
+          suggestion: '请重新解析配置并选择 NeoForge 加载器版本。',
+        });
+      }
+      await this.neoforge.assertCompatible(lock.minecraft.version, lock.loader.version);
     }
   }
 

@@ -62,6 +62,11 @@ export function toBmclapiUrl(url: string): string | null {
       return `${BMCLAPI_BASE}/assets${parsed.pathname}${parsed.search}`;
     case 'maven.fabricmc.net':
       return `${BMCLAPI_BASE}/maven${parsed.pathname}${parsed.search}`;
+    case 'maven.neoforged.net': {
+      // 官方仓库路径为 /releases/...，BMCLAPI 镜像对应 /maven/...（无 releases 段）
+      const repoPath = parsed.pathname.startsWith('/releases/') ? parsed.pathname.slice('/releases'.length) : parsed.pathname;
+      return `${BMCLAPI_BASE}/maven${repoPath}${parsed.search}`;
+    }
     case 'meta.fabricmc.net':
       return `${BMCLAPI_BASE}/fabric-meta${parsed.pathname}${parsed.search}`;
     default:

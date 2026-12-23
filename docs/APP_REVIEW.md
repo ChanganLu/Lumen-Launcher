@@ -28,7 +28,7 @@ These are the same public endpoints used by the official Minecraft launcher and 
 
 The launcher uses its **own** Azure application registration (Application/client ID) created by the developer. We do not reuse, embed or proxy another launcher's Client ID. The refresh token and Minecraft access token obtained from these endpoints are stored only on the user's own computer and are passed only to the local Java game process the user launches.
 
-Other network requests made by the launcher are limited to public content APIs used to download files the user requests for personal use: Mojang version manifest / piston-data / libraries / resources, Fabric Meta & Maven, Modrinth API, CurseForge API (with the user's own API key), PaperMC Fill API and Purpur API.
+Other network requests made by the launcher are limited to public content APIs used to download files the user requests for personal use: Mojang version manifest / piston-data / libraries / resources, Fabric Meta & Maven (including the Fabric installer), the official Forge and NeoForge Maven repositories (falling back to the public BMCLAPI mirror when unreachable), a public pack-format index hosted on jsDelivr for resource-pack compatibility checks, Modrinth API, CurseForge API (with the user's own API key), PaperMC Fill API and Purpur API.
 
 ## 3. How user credentials and data are handled
 
@@ -40,8 +40,8 @@ Other network requests made by the launcher are limited to public content APIs u
 
 ## 4. What the application does and does not do
 
-- It manages local "profiles" (Minecraft version, Fabric/Vanilla loader, mods, resource packs, JVM options) in human-readable JSON files.
-- It downloads game files, libraries, assets, mods and server jars from official/authorized public sources, verifies their hashes, and stores them in a local content-addressed library.
+- It manages local "profiles" (Minecraft version, Vanilla/Fabric/Forge/NeoForge loader, mods, resource packs, JVM options) in human-readable JSON files, and can import local mod/resource-pack files after a version/loader compatibility check (incompatible files require explicit user confirmation to force-import).
+- It downloads game files, libraries, assets, mods and server files (Vanilla/Paper/Purpur/Fabric/Forge/NeoForge) from official/authorized public sources, verifies their hashes, and stores them in a local content-addressed library. Fabric/Forge/NeoForge servers support mods (Modrinth, CurseForge with the user's own key, or local files) and server instances can be deleted by the user after confirmation.
 - It verifies the integrity of the local instance before each launch and repairs missing or corrupted files from the local library.
 - It launches the locally installed Java `minecraft` client with the user's own session token.
 - It does **not** bypass authentication, does **not** generate or share "cracked" session tokens, does **not** redistribute Minecraft assets, does **not** modify or patch the game jar to circumvent ownership checks, and does **not** act as an authentication proxy or token-sharing service for third parties.

@@ -27,6 +27,8 @@ export interface ResolvedLibraryFile {
   /** 旧版 natives jar：需要解压到 natives 目录 */
   isNativeExtract?: boolean;
   extractExclude?: string[];
+  /** 没有远程下载地址、由加载器安装器在本地生成的库（如 Forge 的 client 分类器 jar） */
+  localArtifact?: boolean;
 }
 
 export interface LibraryResolution {
@@ -104,7 +106,12 @@ export function resolveLibraries(
     const artifact = lib.downloads?.artifact;
     if (artifact) {
       if (!artifact.url) {
-        warnings.push(`库 ${lib.name} 没有下载地址，已跳过`);
+        if (artifact.sha1) {
+          // 加载器安装器在本地生成的库（如 Forge client 分类器 jar）：保留条目与哈希，由解析器从安装器输出目录入库
+          pushClasspath({ ...fromDownloadInfo(lib.name, artifact.path ?? mavenRelativePath(maven), artifact), url: '', source, localArtifact: true });
+          continue;
+        }
+        warnings.push(`库 ${lib.name} 没有下载地址且缺少哈希，已跳过`);
         continue;
       }
       pushClasspath({ ...fromDownloadInfo(lib.name, artifact.path ?? mavenRelativePath(maven), artifact), source });

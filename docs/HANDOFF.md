@@ -1,7 +1,56 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-22，版本 v0.3.1，分支 master）**
-> 新会话请先读本“v0.3.1 排障更新”，再读下方 v0.3.0 / v0.2.0 交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-23，版本 v0.4.0，分支 master）**
+> 新会话请先读下方“v0.4.0 交接”（Forge / NeoForge 客户端、服务端扩展、本地导入），再按需阅读 v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.4.0 交接（2026-12-23：Forge / NeoForge 客户端、服务端扩展、本地导入与强制导入）
+
+### 本轮完成内容（均已通过类型检查、测试与构建）
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| Forge 客户端加载器 | `ForgeService`：`maven.minecraftforge.net` 的 `maven-metadata.xml` + `promotions_slim.json`（推荐/latest，30 分钟缓存）；`listMcVersions/listVersions/defaultVersion/assertCompatible/installerInfo/fetchInstallerSha1`。`LoaderInstallerService.ensureForgeClient` 下载 `.sha1` 校验的安装器并 `--installClient`，读取合并生成的 `versions/<mc>-forge-<ver>/<mc>-forge-<ver>.json`（`ForgeBootstrap`、`--launchTarget forge_client`）。`resolveLibraries` 保留 URL 为空但有 sha1 的 `localArtifact`（`net.minecraftforge:forge:...:client`），解析器从安装目录校验并 `addBuffer` 入库 CAS | `core/src/loaders/{forge,installer}.ts`、`mojang/libraries.ts`、`profile/resolver.ts` |
+| NeoForge 客户端加载器 | `NeoForgeService`：`maven.neoforged.net/releases` 元数据（官方不可达时回退 BMCLAPI），NeoForge→MC 映射（旧 `21.11.48→1.21.11`、`20.4.x→1.20.4`，新 `26.4.1.5-beta→26.4.1` 按已知 MC 集合消歧）、预发布识别与稳定优先排序。官方 Maven 不可达时 `createMirroredNeoForgeInstaller` 重打包安装器改写 `version.json`/`install_profile.json` 为 `https://bmclapi2.bangbang93.com/maven/`（含 `+`→`%2B`），`preseedMirroredLibraries` 用 `ResourceLibrary.ensureObject` 先下载依赖入库 CAS（429 限流退避 10–60s、最多 8 次）再复制到安装目录，安装器 `--installClient`（`net.neoforged.fml.startup.Client`）；`normalizeNeoForgeUrls` 还原锁文件 URL 为官方地址 | `core/src/loaders/{neoforge,installer}.ts`、`net/mirror.ts`（neoforged `/releases` 去掉后映射 `/maven`） |
+| 加载器版本查询（UI/CLI） | `LauncherContext.listLoaderVersions(type, mc)` → `{versions, defaultVersion}`；IPC `loaders.versions`。新建配置对话框、配置详情“游戏与加载器”加载器下拉新增 Forge / NeoForge，并显示对应版本选择器/推荐标记；CLI `--loader forge|neoforge` 生效 | `context.ts`、`main.ts`、`ProfilesPage.tsx`、`ProfileDetail.tsx`、`cli.ts` |
+| 启动校验 | `GameLauncher` 构造接收 `forge`/`neoforge`，启动前校验加载器版本与 MC 兼容（`LOADER_INCOMPATIBLE`）；合并版本 JSON、classpath、natives、dry-run 全链路支持 Forge/NeoForge | `launch/launcher.ts` |
+| 本地模组/资源包导入（检查） | `versions.ts`：`parseVersionParts` / `compareVersionNumbers` / `satisfiesSemverRange` / `satisfiesMavenRange`；`importer/inspect.ts`：Fabric（`fabric.mod.json`，含 fabricloader 范围）、Quilt（识别并提示不支持）、Forge/NeoForge（`mods.toml` / `neoforge.mods.toml`，加载器家族推断、Maven 范围、旧 `mcmod.info`）、资源包（`pack.mcmeta` 的 `pack_format`/`supported_formats`/`min_format`/`max_format`）、无法识别=不兼容；`importer/packFormats.ts` + 内置 `data/pack-formats.json`（479 条）+ 缓存 `meta/pack_formats.json` + jsDelivr 刷新（`misode/mcmeta@summary/versions/data.min.json`） | `core/src/versions.ts`、`core/src/importer/*` |
+| 本地导入（强制导入） | Profile schema `Requirement.local` / `ModSource 'local'` / `LockedModFile.local`；解析器 `resolveLocal`；`context.inspectImport(profileId, kind, filePath)` 与 `importLocalFile(profileId, kind, filePath, {force})`：不兼容且未 force 抛 `IMPORT_INCOMPATIBLE`（列出原因与强制导入建议），force 后 CAS 入库（`source:'local'`）、记录 `allowIncompatible` 与 `reasons`；启动日志对强制导入文件输出警告（不阻止启动）；本地条目不可手动覆盖。桌面端 `RequirementSection` 新增“从本地文件导入…”按钮 + `LocalImportDialog`（勾选后“强制导入”按钮才可用）+ 本地/强制导入徽标与原因；IPC `dialog.pickFile`、`profiles.inspectImport`、`profiles.importFile`；CLI `profile import <id> <file> [--kind mod|resourcepack] [--force]` | `profile/{schema,resolver}.ts`、`importer/*`、`context.ts`、`main.ts`、`localImportDialog`/`RequirementSection.tsx`、`cli.ts` |
+| 服务端类型扩展 | `ServerType` 新增 `fabric`/`forge`/`neoforge`；`ServerManager.listVersions/listBuilds` 分流到 `FabricService.listGameVersions/listLoaders`、`ForgeService.listMcVersions/promotions`、`NeoForgeService.listMcVersions/versionsForMc`；`create` 调用 `LoaderInstallerService.installFabricServer/installForgeServer/installNeoForgeServer`（Fabric 用 fabric-installer CLI；Forge/NeoForge `--installServer`，NeoForge 镜像+预下载）。`ServerInstance formatVersion:2`（`launch: {kind:'jar'|'args',...}`、`loaderVersion`、`mods`、`lockedMods`；v1 读取兼容）；`launchHint` 按类型生成；仍生成 `server.properties` 与 `eula=false` 模板，EULA 只有显式 `confirmed:true` 才写 `eula=true` | `server/{providers,serverManager}.ts`、`loaders/{fabric,installer}.ts`、`context.ts` |
+| 服务端删除 | `ServerManager.deleteServer(id, {confirmed:true})` 递归删除 `<data>/servers/<id>`（不触碰 `library/objects`）；未确认抛 `DELETE_CONFIRMATION_REQUIRED`；桌面端“删除服务端…”+ConfirmDialog；CLI `server delete <id> --yes`（提示将被删除的目录与 CAS 不受影响） | `server/serverManager.ts`、`context.ts`、`main.ts`、`ServersPage.tsx`、`cli.ts` |
+| 服务端模组 | `addServerMod/removeServerMod/installServerMods/inspectServerMod/importServerMod`：仅 Fabric/Forge/NeoForge（其它 `SERVER_NO_MODS` 可读错误）；复用 `ProfileResolver.resolveModRequirements`；下载入库 CAS → 复制到 `<serverDir>/mods/`；移除时重解析依赖并只删除此前接管的过期文件（`path.basename` 校验，不删用户手动文件）；本地导入做检查与强制导入（`allowIncompatible`/`reasons`）。桌面端服务端卡片新增“服务端模组”面板（列表/依赖/移除/Modrinth/CurseForge 输入与通道/本地导入弹窗/进度条）；IPC `servers.{delete,addMod,removeMod,inspectMod,importMod,installMods}`；CLI `server mods|add-mod|import-mod|remove-mod` | `server/serverManager.ts`、`profile/resolver.ts`（公开 `resolveModRequirements`）、`context.ts`、`main.ts`、`ServersPage.tsx`、`cli.ts` |
+| 版本与文档 | 版本号 **0.4.0**（package.json ×4、CLI `VERSION`、桌面 `APP_VERSION`、默认 launcherVersion、UA）；`CHANGELOG.md` 新增 [0.4.0]；`docs/PITFALLS.md` 新增 #19–#24；`docs/AGENTS.md` 更新；新增 `archive/README.md`（本轮无可归档的已跟踪临时文件，探测产物在 gitignored `.dev-data/probe`） | 根配置、`docs/*`、`archive/README.md` |
+
+### 本轮验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**12 个测试文件 / 128 个测试全部通过**（新增 `packages/core/test/importers.test.ts` 18 个：semver/Maven 范围、NeoForge 版本映射、Fabric/Forge/NeoForge/Quilt/旧 `mcmod.info` 检查、资源包格式、内置格式表、ServerManager v1 兼容/删除确认与 CAS 保留/`SERVER_NO_MODS`/本地模组导入-拒绝-强制-移除清理-重复添加）。原有 110 个测试全部通过。
+- `pnpm build`（CLI + 桌面端）通过；桌面端 `pnpm e2e`（全新临时数据目录，`LUMEN_USER_DATA_DIR`）通过并输出截图（配置创建、sodium 自动选版、手动覆盖、浅色+星蓝主题、账号错误、实验性共享存储、服务端弹窗、资源库/数据目录迁移）。
+- **真实 CLI 验证（`--data-dir .dev-data`，未触碰用户真实 `%APPDATA%` 配置/账号/存档）**：
+  - `server versions/builds`：fabric（26.4.1 共 50 个）、forge（79 个 MC 版本）、neoforge（23 个 MC 版本；`26.4.1` → `26.4.1.5-beta…`、`1.21.11` → `21.11.48` 稳定）均正常（NeoForge 元数据官方超时后自动切 BMCLAPI）。
+  - Fabric 服务端：`server create --type fabric --mc 26.4.1` 真实运行 Fabric Installer 2.0.1 成功（Loader 0.20.1、`fabric-server-launch.jar`、Java 25）；`server add-mod fabric-26-server fabric-api` 成功（`fabric-api-0.170.1+26.4.1.jar` 进入 `mods/`）；`server import-mod` 兼容 Fabric 模组成功、不兼容模组默认拒绝、`--force` 强制导入（`[本地导入·强制]`）、`server remove-mod 3` 删除文件并保留其它模组；`server accept-eula --yes` 给出 `java -Xms512M -Xmx4096M -jar fabric-server-launch.jar nogui`；`server delete --yes` 删除目录且 `library stats` 显示资源库对象保留（`mod 4 个`）。
+  - Forge 服务端：`server create --type forge --mc 1.21.11` 成功（61.2.6，生成 `libraries/net/minecraftforge/forge/1.21.11-61.2.6/{win,unix}_args.txt` 与 `forge-1.21.11-61.2.6-shim.jar`）；`server delete --yes` 成功。
+  - NeoForge 服务端：`server create --type neoforge --mc 26.4.1` 在镜像改写 + 预下载 + 限流退避后成功（26.4.1.5-beta，生成 `libraries/net/neoforged/neoforge/26.4.1.5-beta/{win,unix}_args.txt`）；`accept-eula` 提示 `java -Xms512M -Xmx4096M @user_jvm_args.txt @libraries/net/neoforged/neoforge/26.4.1.5-beta/win_args.txt nogui`；`server delete --yes` 成功。
+  - 客户端 Forge：`profile create --name "Forge 1.21 Test" --mc 1.21.11 --loader forge --loader-version 61.2.6` → 生效版本 `1.21.11-forge-61.2.6`、主类 `net.minecraftforge.bootstrap.ForgeBootstrap`、113 个 classpath 库；`profile install` 完成（4709 文件、132 个新下载、复用 4577）；`--dry-run` 使用 Java 21.0.13.1，命令含 `--launchTarget forge_client`。
+  - 客户端 NeoForge：`profile create --name "Neo 26 Test" --mc 26.4.1 --loader neoforge --loader-version 26.4.1.5-beta` → 生效版本 `neoforge-26.4.1.5-beta`、主类 `net.neoforged.fml.startup.Client`、101 个 classpath 库；`profile install` 完成（5508 文件、13 个新下载、复用 5495）；`--dry-run` 使用 Java 25.0.1，命令含 `--fml.neoForgeVersion 26.4.1.5-beta --fml.mcVersion 26.4.1`。
+  - 本地导入：Fabric Profile 导入 `demo-compat.jar`（`depends.minecraft >=26.4 <26.5`、`fabricloader >=0.16.0`）成功入锁；`demo-old.jar`（`>=1.20 <1.21`）默认拒绝；`--force` 后入锁且 dry-run 输出 `[Lumen] 警告：Demo Old（demo-old.jar）是强制导入的不兼容文件（…），如果游戏/加载器因此报错，请移除或更换该文件。`；验证后已从 `.dev-data` 的 `fabric-26-4-1` Profile 移除本地测试模组（现仅保留 sodium）。
+- 本轮在 `.dev-data` 留下用于验证的 Profile（`forge-1-21-test`、`neo-26-test-2` 等）与 `loader-installs/`，均为 gitignored 开发数据；未写入真实用户数据目录、未改动用户已保存的 Client ID 与账号。
+
+### 已知限制与注意事项（v0.4.0）
+
+- **Forge / NeoForge 客户端尚未在本轮真实启动到主菜单**（已完成真实安装器安装、解析、`profile install` 与 `--dry-run` 命令核对；Fabric 26.4.1 曾在 v0.2.0 真实启动到主菜单）。如需确认 GUI 启动，请在桌面端/CLI 启动并查看 `<数据目录>/logs/launcher.log`（桌面）或 `logs/lumen-launch-*.log`。
+- **NeoForge 安装依赖 BMCLAPI**：本机 `maven.neoforged.net` TCP 超时；BMCLAPI 限流（~10 req/分钟）且 302 目标镜像偶发不可用，预下载会退避重试（10–60s），首次安装可能耗时数分钟；已下载库进入 CAS，重试/其它安装可复用。`26.4.1` 目前只有 `26.4.1.x-beta`，默认选择最新 beta。
+- **服务端范围**：仍不启动/管理服务端进程（只生成实例、模板、启动提示与模组文件）；服务端模组固定复制到 `mods/`（不使用共享存储硬链接）；Paper/Purpur 插件管理未实现；添加模组需 Modrinth 公开访问或 CurseForge key；服务端模组无 UI 通道搜索（通过项目 slug + 来源 + 通道添加；本地导入有检查弹窗）。
+- **本地导入**：Quilt 仅识别提示不支持；同一 modId 的本地条目重复导入会被 `DUPLICATE_REQUIREMENT` 拦截（需先移除）；强制导入只记录警告，不阻止启动；无法识别的文件一律按不兼容处理。
+- 其余延续：CurseForge 未用真实 key 联调；macOS/Linux 无实机验证；复制策略资源占用较大；打包安装程序未做。**本轮未 push 到 GitHub**（仅本地提交，除非用户另行指示）。
+
+### 下一步建议（按优先级）
+
+1. 用 Forge（如 1.21.11 + Forge 61.2.6）与 NeoForge（26.4.1 + 26.4.1.5-beta）在真实桌面端**启动到主菜单**，确认窗口/日志/模组加载正常；若需要，为 `profile launch --dry-run` 之前的未安装状态给出更明确的“请先安装/校验”提示（当前直接报 `LOADER_LIBRARY_MISSING`）。
+2. 服务端运行管理：服务端进程启动/停止/控制台日志（JVM 内存与 `user_jvm_args.txt` 联动、EULA 显式确认后一键启动）、服务端模组搜索面板、Paper/Purpur 插件管理。
+3. 桌面端对服务端模组添加/导入/删除的 E2E 自动化（Playwright 可隐藏/模拟原生文件对话框，或直接调用 IPC）；深/浅主题下新增界面（本地导入弹窗、服务端模组面板、删除确认）的截图巡检。
+4. 本地导入体验细化：本地条目替换/重新导入、强制导入原因的 UI 换行、资源包格式表手动刷新入口。
+5. 延续项：CurseForge 真 key 联调、macOS/Linux 实机、复制策略空间提示、打包发布。
+
+---
 
 ## v0.3.3 发布准备：英文 README、审核说明与推送 GitHub
 

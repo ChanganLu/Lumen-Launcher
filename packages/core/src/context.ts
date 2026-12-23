@@ -11,9 +11,14 @@ import { AuthService, type AccountListResult, type DeviceLoginOptions } from './
 import type { DeviceCodeInfo } from './auth/microsoft';
 import type { PublicAccount } from './auth/accountStore';
 import { copyDirectory, isSubPath } from './fsutil';
+import { inspectImportBytes, type ImportInspection, type ImportKind } from './importer/inspect';
+import { loadPackFormatTable } from './importer/packFormats';
 import { cfLoaderName, cfLoaderType, CurseForgeClient, CF_CLASS_RESOURCE_PACKS, CF_CLASS_MODS, type CfFile, type CfMod } from './curseforge/client';
 import { errorMessage, LauncherError, toUserFacingError, type UserFacingError } from './errors';
 import { FabricService, type FabricLoaderEntry } from './loaders/fabric';
+import { ForgeService } from './loaders/forge';
+import { LoaderInstallerService } from './loaders/installer';
+import { NeoForgeService } from './loaders/neoforge';
 import {
   Installer,
   type InstallReport,
@@ -45,7 +50,12 @@ import {
   type Requirement,
 } from './profile/schema';
 import { ServerProviders, type ServerBuildSummary, type ServerType } from './server/providers';
-import { ServerManager, type CreateServerInput, type ServerDetails, type ServerHooks } from './server/serverManager';
+import {
+  ServerManager,
+  type CreateServerInput,
+  type ServerDetails,
+  type ServerHooks,
+} from './server/serverManager';
 
 export const LAUNCHER_NAME = 'lumen-launcher';
 
@@ -154,6 +164,9 @@ export class LauncherContext {
   readonly library: ResourceLibrary;
   readonly mojang: MojangService;
   readonly fabric: FabricService;
+  readonly forge: ForgeService;
+  readonly neoforge: NeoForgeService;
+  readonly loaderInstaller: LoaderInstallerService;
   readonly modrinth: ModrinthClient;
   readonly profiles: ProfileStore;
   readonly resolver: ProfileResolver;
@@ -171,7 +184,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.3.0';
+    this.launcherVersion = options.launcherVersion ?? '0.4.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -186,11 +199,16 @@ export class LauncherContext {
       logger: this.logger,
     });
     this.fabric = new FabricService({ http: this.http, mojang: this.mojang, logger: this.logger });
+    this.forge = new ForgeService(this.http, this.mojang.loadersDir(), this.logger);
+    this.neoforge = new NeoForgeService(this.http, this.mojang, this.mojang.loadersDir(), this.logger);
     this.modrinth = new ModrinthClient(this.http);
     this.profiles = new ProfileStore(this.dataDir, this.logger);
     this.resolver = new ProfileResolver({
       mojang: this.mojang,
       fabric: this.fabric,
+      forge: this.forge,
+      neoforge: this.neoforge,
+      getLoaderInstaller: () => this.loaderInstaller,
       modrinth: this.modrinth,
       getCurseForge: () => this.curseForge,
       library: this.library,
@@ -225,6 +243,20 @@ export class LauncherContext {
       platform: this.platform,
       logger: this.logger,
     });
+    this.loaderInstaller = new LoaderInstallerService({
+      dataDir: this.dataDir,
+      http: this.http,
+      library: this.library,
+      mojang: this.mojang,
+      fabric: this.fabric,
+      forge: this.forge,
+      neoforge: this.neoforge,
+      javaService: () => this.javaService,
+      getDownloader: () => this.downloader,
+      resolveUrls: (url) => this.urls(url),
+      config: () => this.config,
+      logger: this.logger,
+    });
     this.authService = new AuthService({
       dataDir: this.dataDir,
       http: this.http,
@@ -237,6 +269,8 @@ export class LauncherContext {
       store: this.profiles,
       installer: this.installer,
       fabric: this.fabric,
+      forge: this.forge,
+      neoforge: this.neoforge,
       javaService: this.javaService,
       config: () => this.config,
       platform: this.platform,
@@ -252,6 +286,12 @@ export class LauncherContext {
       providers: this.serverProviders,
       getDownloader: () => this.downloader,
       resolveUrls: (url) => this.urls(url),
+      resolver: this.resolver,
+      loaderInstaller: () => this.loaderInstaller,
+      fabric: this.fabric,
+      forge: this.forge,
+      neoforge: this.neoforge,
+      mojang: this.mojang,
       logger: this.logger,
     });
   }
@@ -280,7 +320,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.3.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.4.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -290,7 +330,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.3.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.4.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -518,6 +558,97 @@ export class LauncherContext {
 
   storageInfo(profile: Profile): { requested: 'copy' | 'shared'; effective: EffectiveStrategy; note?: string } {
     return describeStorage(profile, this.config);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 本地文件导入（模组 / 资源包）
+  // ---------------------------------------------------------------------------
+
+  /** 检查本地模组/资源包文件与当前配置的兼容性（不写入任何内容） */
+  async inspectImport(profileId: string, kind: ImportKind, filePath: string): Promise<{ inspection: ImportInspection; filePath: string; filename: string }> {
+    const profile = await this.profiles.get(profileId);
+    const filename = path.basename(filePath);
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(filePath);
+    } catch (error) {
+      throw new LauncherError(`无法读取文件：${filePath}（${errorMessage(error)}）`, {
+        code: 'IMPORT_FILE_NOT_FOUND',
+        suggestion: '请确认文件路径存在且可读取。',
+        cause: error,
+      });
+    }
+    const packFormats = kind === 'resourcepack' ? await loadPackFormatTable(this.dataDir, profile.minecraft, this.http, this.logger) : {};
+    const inspection = inspectImportBytes(bytes, filename, kind, { minecraft: profile.minecraft, loader: profile.loader }, packFormats);
+    return { inspection, filePath, filename };
+  }
+
+  /**
+   * 导入本地模组/资源包到 Profile：先做版本/加载器检查，不匹配时默认拒绝；force=true 时强制导入
+   * （启动时若确实不匹配，由游戏/加载器报错）。文件本体保存在内容寻址资源库中。
+   */
+  async importLocalFile(
+    profileId: string,
+    kind: ImportKind,
+    filePath: string,
+    options?: { force?: boolean } & JobHooks,
+  ): Promise<{ profile: Profile; inspection: ImportInspection }> {
+    const profile = await this.profiles.get(profileId);
+    if (kind === 'mod' && profile.loader.type === 'vanilla') {
+      throw new LauncherError('原版配置不能导入模组', {
+        code: 'LOADER_REQUIRED',
+        suggestion: '请先在“游戏与加载器”中把加载器改为 Fabric / Forge / NeoForge，再导入模组；资源包不受此限制。',
+      });
+    }
+    const { inspection, filename } = await this.inspectImport(profileId, kind, filePath);
+    if (!inspection.compatible && !options?.force) {
+      throw new LauncherError(`无法导入「${filename}」：${inspection.reasons.join('；') || '文件与当前配置不兼容'}`, {
+        code: 'IMPORT_INCOMPATIBLE',
+        suggestion:
+          '可确认后选择“强制导入”（启动时若确实不匹配将由游戏/加载器报错）；或更换匹配当前 Minecraft 版本与加载器的文件，或调整配置的版本/加载器后重试。',
+        details: { reasons: inspection.reasons, inspection },
+      });
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(filePath);
+    } catch (error) {
+      throw new LauncherError(`无法读取文件：${filePath}（${errorMessage(error)}）`, {
+        code: 'IMPORT_FILE_NOT_FOUND',
+        suggestion: '请确认文件路径存在且可读取。',
+        cause: error,
+      });
+    }
+    await this.library.addBuffer(bytes, { kind: kind === 'mod' ? 'mod' : 'resourcepack', name: filename, source: 'local' });
+    await this.library.saveIndex();
+    const baseName = filename.replace(/\.[^.]+$/, '') || filename;
+    const project = `local:${inspection.modId ?? baseName}`;
+    const requirement: Partial<Requirement> = {
+      source: 'local',
+      project,
+      title: inspection.name ?? (kind === 'resourcepack' ? baseName : filename),
+      mode: 'pinned',
+      pinnedVersionId: inspection.sha1,
+      pinnedVersionNumber: inspection.version ?? 'local',
+      local: {
+        filename,
+        sha1: inspection.sha1,
+        sha512: inspection.sha512,
+        size: inspection.size,
+        format: inspection.format,
+        modId: inspection.modId,
+        version: inspection.version,
+        allowIncompatible: !inspection.compatible,
+        reasons: inspection.reasons,
+      },
+    };
+    try {
+      const updated = await this.addRequirement(profileId, kind, requirement, options);
+      return { profile: updated, inspection };
+    } catch (error) {
+      // 重复条目等失败：不留下未知的临时状态（资源库对象保留，不会自动删除）
+      throw error;
+    }
   }
 
   async addRequirement(profileId: string, kind: ProjectKind, input: Partial<Requirement>, hooks?: JobHooks): Promise<Profile> {
@@ -781,6 +912,61 @@ export class LauncherContext {
 
   acceptServerEula(id: string, confirmation: { confirmed: boolean }): Promise<ServerDetails> {
     return this.servers.acceptEula(id, confirmation);
+  }
+
+  deleteServer(id: string, confirmation: { confirmed: boolean }): Promise<{ id: string }> {
+    return this.servers.deleteServer(id, confirmation);
+  }
+
+  addServerMod(id: string, input: Partial<Requirement>, hooks?: ServerHooks): Promise<ServerDetails> {
+    return this.servers.addServerMod(id, input, hooks);
+  }
+
+  removeServerMod(id: string, index: number, hooks?: ServerHooks): Promise<ServerDetails> {
+    return this.servers.removeServerMod(id, index, hooks);
+  }
+
+  inspectServerMod(id: string, filePath: string): Promise<ImportInspection> {
+    return this.servers.inspectServerMod(id, filePath);
+  }
+
+  importServerMod(id: string, filePath: string, options?: { force?: boolean } & ServerHooks): Promise<{ server: ServerDetails; inspection: ImportInspection }> {
+    return this.servers.importServerMod(id, filePath, options);
+  }
+
+  installServerMods(id: string, hooks?: ServerHooks): Promise<ServerDetails> {
+    return this.servers.installServerMods(id, hooks);
+  }
+
+  /** 列出某个加载器可用于指定 Minecraft 版本的版本（默认版本为推荐/最新稳定） */
+  async listLoaderVersions(
+    loaderType: 'fabric' | 'forge' | 'neoforge',
+    minecraft: string,
+  ): Promise<{ versions: string[]; defaultVersion?: string }> {
+    if (loaderType === 'fabric') {
+      const { loaders } = await this.fabric.listLoaders(minecraft);
+      const versions = loaders.map((l) => l.version);
+      const stable = loaders.find((l) => l.stable) ?? loaders[0];
+      return { versions, defaultVersion: stable?.version };
+    }
+    if (loaderType === 'forge') {
+      const versions = await this.forge.listVersions(minecraft);
+      let defaultVersion: string | undefined;
+      try {
+        defaultVersion = await this.forge.defaultVersion(minecraft);
+      } catch {
+        defaultVersion = versions[0];
+      }
+      return { versions, defaultVersion };
+    }
+    const versions = await this.neoforge.versionsForMc(minecraft);
+    let defaultVersion: string | undefined;
+    try {
+      defaultVersion = await this.neoforge.defaultVersion(minecraft);
+    } catch {
+      defaultVersion = versions[0];
+    }
+    return { versions, defaultVersion };
   }
 
   /** 把内部错误转为 UI 友好的结构 */

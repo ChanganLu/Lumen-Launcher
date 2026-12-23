@@ -16,7 +16,7 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 11 个测试文件 / 110 个测试） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 12 个测试文件 / 128 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
@@ -57,12 +57,18 @@ packages/
       net/mirror.ts         下载源（official / bmclapi）与 URL 改写、候选顺序
       net/http.ts           HttpClient：GET（重试/镜像回退/超时）与 requestRaw GET/POST（OAuth/Xbox/MC 服务用，不重试、返回状态码与响应体）
       net/downloader.ts     Downloader：流式下载、SHA1/256/512/MD5 校验、原子落盘、并发进度
-      library/resourceLibrary.ts  内容寻址资源库（objects/<前两位>/<哈希>、index.json、usage.json、rebuildIndex）
+      versions.ts           版本号比较、npm-semver 范围（Fabric 依赖）与 Maven 范围（Forge/NeoForge 依赖）判定
+      importer/inspect.ts   本地模组/资源包导入检查（fabric.mod.json / quilt.mod.json / mods.toml / neoforge.mods.toml / mcmod.info / pack.mcmeta）
+      importer/packFormats.ts + importer/data/pack-formats.json   内置 MC→资源包格式表（479 条）+ 缓存 meta/pack_formats.json + jsDelivr 刷新
+      library/resourceLibrary.ts  内容寻址资源库（objects/<前两位>/<哈希>、index.json、usage.json、rebuildIndex；对象类型含 loader_installer / loader_library）
       library/usage.ts      引用计数扫描（仅展示）
       library/materialize.ts      物化策略：CopyStrategy / SharedStrategy（硬链接/符号链接，实验性开关门控）
       library/installer.ts  期望文件清单、分阶段下载入库、物化、轻量校验（stat 缓存+按需哈希）、修复
       mojang/*              版本清单、版本 JSON、rules、libraries 解析、资源索引、Java 运行时、MojangService
-      loaders/fabric.ts     Fabric Meta：加载器列表、profile JSON、Maven 校验侧车补全、兼容性校验
+      loaders/fabric.ts     Fabric Meta：加载器列表、游戏版本列表、profile JSON、Maven 校验侧车补全、兼容性校验、fabric-installer 信息
+      loaders/forge.ts      Forge：maven-metadata / promotions（推荐/latest）、安装器信息与 .sha1
+      loaders/neoforge.ts   NeoForge：maven-metadata（官方不可达回退 BMCLAPI）、版本→MC 映射、稳定版优先排序、安装器信息
+      loaders/installer.ts  LoaderInstallerService：Forge/NeoForge 客户端安装（--installClient，NeoForge 镜像改写安装器 + 预下载 CAS + 429 退避）、Fabric/Forge/NeoForge 服务端安装（fabric-installer CLI、--installServer）
       modrinth/*            Modrinth API 与版本选择（channel：release/beta/alpha）
       curseforge/client.ts  CurseForge API（必须 x-api-key）
       profile/schema.ts     Profile / Lockfile 结构与校验
@@ -72,7 +78,7 @@ packages/
       launch/natives.ts     natives 目录规划与旧版 zip 解压（防路径穿越）
       launch/javaSelect.ts  Java 探测、选择与自动下载
       launch/launcher.ts    GameLauncher：解析→校验→补全→解析账号（离线/正版，经 resolveAuth 注入）→选择 Java→构建命令→spawn；日志命令经 redactCommand 脱敏
-      server/*              服务端分发源（Paper Fill v3 / Purpur / Vanilla）与 ServerManager（EULA 显式确认）
+      server/*              服务端分发源（Paper Fill v3 / Purpur / Vanilla）与 ServerManager（Fabric/Forge/NeoForge 安装、删除实例需确认且不动 CAS、服务端模组 Modrinth/CurseForge/本地导入、server.json v2 兼容 v1、EULA 显式确认）
       context.ts            LauncherContext：聚合全部服务并提供高层操作
     test/                   vitest 单测与本地 HTTP 路由的端到端集成测试（全部离线可跑）
   cli/                      @lumen/cli —— 命令行入口（esbuild 打包为单文件 dist/cli.mjs）
@@ -80,7 +86,7 @@ packages/
     src/main/main.ts        主进程：窗口、IPC（lumen:invoke）、事件推送（lumen:event）
     src/preload/preload.ts  contextBridge 暴露 window.lumen（invoke + onEvent）
     src/shared/api.ts       IPC 方法与事件类型
-    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页）
+    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog 本地导入检查/强制导入弹窗；服务端模组面板）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
     e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
 docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）/ APP_REVIEW.md（英文，面向 Mojang 应用审批的说明）
@@ -97,15 +103,19 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `materialize.test.ts`：复制/硬链接/符号链接（含回退）与复制↔共享切换、实验性开关门控。
   - `launch.test.ts`：参数替换、离线 UUID、Java 版本解析、26.4.1/Fabric 风格启动命令、natives 解压与路径穿越防护。
   - `server.test.ts` / `curseforge.test.ts`：EULA 模板与显式确认、服务端创建与哈希校验、CurseForge API Key 要求与解析。
+  - `importers.test.ts`：semver/Maven 范围、NeoForge 版本映射/排序、Fabric/Forge/NeoForge/Quilt/旧 `mcmod.info` 模组检查、资源包格式检查、内置格式表、ServerManager v1 兼容/删除确认与 CAS 保留/`SERVER_NO_MODS`/本地模组导入-拒绝-强制-移除清理-重复添加。
   - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、403 `Invalid app registration` 白名单错误映射、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
   - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
-- 预期输出：`Test Files 11 passed (11)`，`Tests 110 passed (110)`。
+- 预期输出：`Test Files 12 passed (12)`，`Tests 128 passed (128)`。
 - 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、两步确认开启实验性共享存储再关闭并校验 config.json、服务端新建弹窗加载真实版本/构建列表、资源库重建索引。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
 ## 关键约定
 
+- **本地模组/资源包导入**：先做版本/加载器检查（Fabric semver / Forge·NeoForge Maven 范围 / `mcmod.info` / 资源包 `pack.mcmeta` 与内置格式表）；不兼容默认拒绝，需用户显式确认后强制导入（UI 勾选复选框 / CLI `--force`）。文件存 CAS（`source:'local'`、`pinnedVersionId=sha1`），Profile `Requirement.local` 记录 `allowIncompatible`/`reasons`；强制导入的文件启动时在日志/UI 警告但由游戏/加载器决定是否报错；原版配置不能导入模组（资源包不受限）；Quilt 只识别提示不支持；本地条目不可远端版本覆盖。见 PITFALLS #24。
+- **Forge / NeoForge**：解析会运行官方安装器（`loader-installs/client-<type>-<mc>-<ver>`，marker `.lumen-installed.json`），Forge 客户端带 URL 为空但由安装器本地生成的 `localArtifact`（`net.minecraftforge:forge:...:client`），必须从安装目录校验并 `addBuffer` 入库 CAS（PITFALLS #20）。NeoForge 官方 Maven 不可达时自动重打包安装器为 BMCLAPI 镜像（含 `+`→`%2B`）并用 `ensureObject` 预下载依赖库到 CAS 再复制到安装目录（429 退避），锁文件 URL 还原官方（PITFALLS #19）。
+- **服务端**：`ServerManager` 支持 vanilla/paper/purpur/fabric/forge/neoforge；`server.json` v2（`launch`、`loaderVersion`、`mods`/`lockedMods`）兼容旧 v1。删除必须 `{confirmed:true}`（UI 二次确认 / CLI `--yes`），只删 `servers/<id>` 不动资源库。仅 Fabric/Forge/NeoForge 可加模组（其它 `SERVER_NO_MODS`），模组下载入库后复制到 `mods/`，移除时只删此前接管的过期文件；EULA 仍只能显式确认后写入 `eula=true`（PITFALLS #23）。
 - **所有下载必须校验哈希**（Mojang 元数据/库/资源为 SHA1，Modrinth 优先 SHA1+SHA512，Paper 为 SHA256，Purpur 仅发布 MD5；无哈希的一律拒绝并报 `MISSING_HASH`）。下载先写带随机后缀的临时文件，校验通过后原子重命名；失败按次数重试并回退到另一个下载源（官方 ↔ BMCLAPI）。
 - **错误信息必须人类可读**：`LauncherError(message, { code, suggestion })`；UI 以 toast 显示 message + “建议：suggestion”；CLI 输出 `错误：…` / `建议：…`。
 - **实验性共享存储默认关闭**（`config.json` 的 `experimentalSharedStorage=false`）。关闭时即使配置选择 `shared` 也强制走 `copy`；开启在 UI 中需两步确认并列出风险文案；关闭后实例在下一次校验/启动前自动恢复为真实副本（通过比较源/目标 inode 识别硬链接，绝不把链接误当副本）。
@@ -127,10 +137,11 @@ profiles/<id>.json          Profile 锁文件（人类可读 JSON；可含 insta
 library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）
 library/index.json          对象元数据（kind/name/source/size/verified…）
 library/usage.json          引用计数（hash → {count, profiles[]}，仅展示）
-meta/                       版本清单、版本 JSON、资源索引、加载器 profile 缓存、JRE 清单与运行时（meta/jre/）
+meta/                       版本清单、版本 JSON、资源索引、加载器 profile/版本缓存（forge-versions/promotions、neoforge-versions、fabric-game-versions 等）、pack_formats.json（可选缓存）、JRE 清单与运行时（meta/jre/）
+loader-installs/            Forge / NeoForge 客户端加载器安装目录（client-<type>-<mc>-<ver>/，含 versions/ 与 libraries/，供解析与入库）
 instances/<profileId>/      客户端实例（复制或共享的 libraries/ assets/ versions/ mods/ resourcepacks/ log4j2.xml natives/ logs/ .lumen/；若 Profile 指定 instanceDir 则改为该目录）
 （<Electron userData>/launcher-location.json：数据目录指针，仅桌面端使用，不在数据目录内）
-servers/<serverId>/         服务端实例（server jar、server.properties、eula.txt、server.json），与客户端实例严格分离
+servers/<serverId>/         服务端实例（server.properties、eula.txt、server.json；jar 型含服务端 jar，Fabric 含 fabric-server-launch.jar/server.jar/libraries/，Forge/NeoForge 含 libraries/.../win_args.txt|unix_args.txt、run.bat/run.sh、user_jvm_args.txt；模组型含 mods/），与客户端实例严格分离
 ```
 
 ## 跨平台说明

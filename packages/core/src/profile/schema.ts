@@ -1,9 +1,25 @@
 import { LauncherError } from '../errors';
 import type { StabilityChannel } from '../modrinth/select';
+import { normalizeHash } from '../net/downloader';
 
 export type LoaderType = 'vanilla' | 'fabric' | 'forge' | 'neoforge';
 export type SupportedLoaderType = 'vanilla' | 'fabric';
-export type ModSource = 'modrinth' | 'curseforge';
+export type ModSource = 'modrinth' | 'curseforge' | 'local';
+
+/** 本地导入的模组 / 资源包文件信息（导入时已检查版本并保存到资源库） */
+export interface LocalFileInfo {
+  filename: string;
+  sha1: string;
+  sha512?: string;
+  size: number;
+  /** 识别出的格式：fabric / quilt / forge / neoforge / resourcepack */
+  format?: string;
+  modId?: string;
+  version?: string;
+  /** 是否在版本/加载器不匹配时被用户强制导入（启动时若真的不兼容由游戏报错） */
+  allowIncompatible?: boolean;
+  reasons?: string[];
+}
 type RequirementKind = 'mod' | 'resourcepack';
 export type StorageStrategy = 'copy' | 'shared';
 
@@ -19,9 +35,11 @@ export interface Requirement {
   mode: 'auto' | 'pinned';
   /** auto 模式下的最低稳定通道，默认 release（只选 release 版本） */
   channel?: StabilityChannel;
-  /** pinned 模式：Modrinth version id 或 CurseForge file id */
+  /** pinned 模式：Modrinth version id 或 CurseForge file id；本地导入时为文件 sha1 */
   pinnedVersionId?: string;
   pinnedVersionNumber?: string;
+  /** source === 'local' 时的本地文件元数据 */
+  local?: LocalFileInfo;
 }
 
 export interface LockedModFile {
@@ -47,6 +65,8 @@ export interface LockedModFile {
   channel?: StabilityChannel;
   /** 若该条目是自动解决的必需依赖，记录上游模组 slug */
   dependencyOf?: string;
+  /** 本地导入文件（source === 'local'） */
+  local?: LocalFileInfo;
 }
 
 export interface LockedLibrary {
@@ -61,6 +81,8 @@ export interface LockedLibrary {
   source: 'minecraft' | 'loader';
   isNativeExtract?: boolean;
   extractExclude?: string[];
+  /** 无远程地址、由加载器安装器生成的库（如 Forge client jar） */
+  localArtifact?: boolean;
 }
 
 export interface ProfileLock {
@@ -110,7 +132,7 @@ export interface Profile {
 }
 
 const LOADER_TYPES: LoaderType[] = ['vanilla', 'fabric', 'forge', 'neoforge'];
-const SOURCES: ModSource[] = ['modrinth', 'curseforge'];
+const SOURCES: ModSource[] = ['modrinth', 'curseforge', 'local'];
 const CHANNELS: StabilityChannel[] = ['release', 'beta', 'alpha'];
 
 export interface ProfileInput {
@@ -141,6 +163,33 @@ export function normalizeRequirement(raw: unknown, kind: RequirementKind): Requi
   const requirement: Requirement = { source, project, mode };
   if (typeof input.projectId === 'string' && input.projectId) requirement.projectId = input.projectId;
   if (typeof input.title === 'string' && input.title) requirement.title = input.title;
+
+  if (source === 'local') {
+    const raw = (input.local && typeof input.local === 'object' ? input.local : {}) as Record<string, unknown>;
+    const filename = typeof raw.filename === 'string' ? raw.filename.trim() : '';
+    const sha1 = normalizeHash(typeof raw.sha1 === 'string' ? raw.sha1 : undefined);
+    if (!filename || !sha1) {
+      throw invalid(`本地导入条目「${requirement.title ?? project}」缺少文件名或 SHA1`);
+    }
+    const local: LocalFileInfo = {
+      filename,
+      sha1,
+      size: typeof raw.size === 'number' && raw.size >= 0 ? Math.round(raw.size) : 0,
+    };
+    const sha512 = normalizeHash(typeof raw.sha512 === 'string' ? raw.sha512 : undefined);
+    if (sha512) local.sha512 = sha512;
+    if (typeof raw.format === 'string' && raw.format) local.format = raw.format;
+    if (typeof raw.modId === 'string' && raw.modId) local.modId = raw.modId;
+    if (typeof raw.version === 'string' && raw.version) local.version = raw.version;
+    if (raw.allowIncompatible === true) local.allowIncompatible = true;
+    if (Array.isArray(raw.reasons)) local.reasons = raw.reasons.filter((r): r is string => typeof r === 'string');
+    requirement.mode = 'pinned';
+    requirement.local = local;
+    requirement.pinnedVersionId = sha1;
+    requirement.pinnedVersionNumber = local.version ?? 'local';
+    return requirement;
+  }
+
   if (channel) requirement.channel = channel;
   if (typeof input.pinnedVersionId === 'string' && input.pinnedVersionId) requirement.pinnedVersionId = input.pinnedVersionId;
   if (typeof input.pinnedVersionNumber === 'string' && input.pinnedVersionNumber) requirement.pinnedVersionNumber = input.pinnedVersionNumber;

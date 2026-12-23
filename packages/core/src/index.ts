@@ -1,4 +1,7 @@
 export * from './errors';
+export * from './versions';
+export * from './importer/inspect';
+export * from './importer/packFormats';
 export * from './fsutil';
 export * from './auth/accountStore';
 export * from './auth/offline';
@@ -22,6 +25,9 @@ export * from './mojang/libraries';
 export * from './mojang/effectiveVersion';
 export * from './mojang/javaRuntime';
 export * from './loaders/fabric';
+export * from './loaders/forge';
+export * from './loaders/neoforge';
+export * from './loaders/installer';
 export * from './modrinth/client';
 export * from './modrinth/select';
 export * from './curseforge/client';

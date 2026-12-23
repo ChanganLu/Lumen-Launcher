@@ -5,12 +5,15 @@ import type { HttpClient } from '../net/http';
 import { OFFICIAL_URLS } from '../net/mirror';
 import type { MojangService } from '../mojang/mojangService';
 
-export type ServerType = 'vanilla' | 'paper' | 'purpur';
+export type ServerType = 'vanilla' | 'paper' | 'purpur' | 'fabric' | 'forge' | 'neoforge';
 
-export const SERVER_TYPES: { id: ServerType; label: string; description: string }[] = [
-  { id: 'paper', label: 'Paper', description: '高性能插件服务端（PaperMC Fill v3 API）' },
-  { id: 'purpur', label: 'Purpur', description: '基于 Paper 的可配置服务端（Purpur API）' },
-  { id: 'vanilla', label: 'Vanilla 原版', description: 'Mojang 官方服务端' },
+export const SERVER_TYPES: { id: ServerType; label: string; description: string; supportsMods: boolean }[] = [
+  { id: 'paper', label: 'Paper', description: '高性能插件服务端（PaperMC Fill v3 API）', supportsMods: false },
+  { id: 'purpur', label: 'Purpur', description: '基于 Paper 的可配置服务端（Purpur API）', supportsMods: false },
+  { id: 'fabric', label: 'Fabric', description: 'Fabric 服务端（官方安装器，支持模组）', supportsMods: true },
+  { id: 'forge', label: 'Forge', description: 'Forge 服务端（官方安装器，支持模组）', supportsMods: true },
+  { id: 'neoforge', label: 'NeoForge', description: 'NeoForge 服务端（官方安装器，支持模组）', supportsMods: true },
+  { id: 'vanilla', label: 'Vanilla 原版', description: 'Mojang 官方服务端', supportsMods: false },
 ];
 
 export interface ServerDownloadInfo {
@@ -89,10 +92,17 @@ export class ServerProviders {
         const data = await this.http.getJson<{ versions?: string[] }>(`${OFFICIAL_URLS.purpurApi}/purpur`);
         return (data.versions ?? []).filter(isReleaseLike);
       }
+      case 'fabric':
+      case 'forge':
+      case 'neoforge':
+        throw new LauncherError(`服务端类型 ${type} 的版本列表由加载器服务提供`, {
+          code: 'SERVER_TYPE_UNKNOWN',
+          suggestion: '请通过 ServerManager 获取。',
+        });
       default:
         throw new LauncherError(`未知的服务端类型：${String(type)}`, {
           code: 'SERVER_TYPE_UNKNOWN',
-          suggestion: '请选择 Paper、Purpur 或 Vanilla。',
+          suggestion: '请选择 Paper、Purpur、Fabric、Forge、NeoForge 或 Vanilla。',
         });
     }
   }
@@ -242,9 +252,9 @@ export class ServerProviders {
         },
       };
     }
-    throw new LauncherError(`未知的服务端类型：${String(type)}`, {
+    throw new LauncherError(`服务端类型 ${type} 的下载信息由加载器安装器提供`, {
       code: 'SERVER_TYPE_UNKNOWN',
-      suggestion: '请选择 Paper、Purpur 或 Vanilla。',
+      suggestion: '请通过 ServerManager 创建。',
     });
   }
 }

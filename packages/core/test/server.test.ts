@@ -117,8 +117,8 @@ describe('ServerManager', () => {
     // 与客户端实例目录严格分离
     await expect(fsp.access(path.join(tmpRoot, 'instances'))).rejects.toThrow();
 
-    expect(await fsp.readFile(details.jarPath)).toEqual(jarPayload);
-    expect(details.jar.filename).toBe('paper-1.21.11-133.jar');
+    expect(await fsp.readFile(details.jarPath!)).toEqual(jarPayload);
+    expect(details.jar!.filename).toBe('paper-1.21.11-133.jar');
     expect(details.eulaState).toBe('declined');
     const eulaText = await fsp.readFile(details.eulaPath, 'utf8');
     expect(eulaText).toContain('eula=false');

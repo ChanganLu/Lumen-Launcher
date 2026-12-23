@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import {
   cfFileHashes,
   cfLoaderName,
@@ -14,7 +16,10 @@ import type { MojangService } from '../mojang/mojangService';
 import { createRuleEnvironment } from '../mojang/rules';
 import { mavenKey, parseMavenName, type VersionJson } from '../mojang/versionJson';
 import type { FabricService } from '../loaders/fabric';
-import type { ResourceLibrary } from '../library/resourceLibrary';
+import type { ForgeService } from '../loaders/forge';
+import type { LoaderInstallerService } from '../loaders/installer';
+import type { NeoForgeService } from '../loaders/neoforge';
+import { primaryHash, type ResourceLibrary } from '../library/resourceLibrary';
 import { silentLogger, type Logger } from '../logger';
 import type { ModrinthClient, ModrinthProject, ModrinthVersion } from '../modrinth/client';
 import {
@@ -26,7 +31,7 @@ import {
   type ProjectKind,
   type StabilityChannel,
 } from '../modrinth/select';
-import { normalizeHash } from '../net/downloader';
+import { hashBuffer, normalizeHash } from '../net/downloader';
 import type { PlatformInfo } from '../platform';
 import {
   loaderDisplayName,
@@ -37,9 +42,26 @@ import {
   type Requirement,
 } from './schema';
 
+export interface ResolveProgress {
+  phase: string;
+  label: string;
+  done?: number;
+  total?: number;
+  bytesDone?: number;
+  bytesTotal?: number;
+}
+
+export interface ResolveOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: ResolveProgress) => void;
+}
+
 export interface ProfileResolverOptions {
   mojang: MojangService;
   fabric: FabricService;
+  forge: ForgeService;
+  neoforge: NeoForgeService;
+  getLoaderInstaller: () => LoaderInstallerService;
   modrinth: ModrinthClient;
   getCurseForge: () => CurseForgeClient;
   library: ResourceLibrary;
@@ -76,6 +98,7 @@ function toLockedLibrary(file: ResolvedLibraryFile): LockedLibrary {
   if (file.size !== undefined) locked.size = file.size;
   if (file.isNativeExtract) locked.isNativeExtract = true;
   if (file.extractExclude && file.extractExclude.length > 0) locked.extractExclude = file.extractExclude;
+  if (file.localArtifact) locked.localArtifact = true;
   return locked;
 }
 
@@ -126,6 +149,9 @@ function cfFileMatches(file: CfFile, mcVersion: string, loaderName: string | nul
 export class ProfileResolver {
   private readonly mojang: MojangService;
   private readonly fabric: FabricService;
+  private readonly forge: ForgeService;
+  private readonly neoforge: NeoForgeService;
+  private readonly getLoaderInstaller: () => LoaderInstallerService;
   private readonly modrinth: ModrinthClient;
   private readonly getCurseForge: () => CurseForgeClient;
   private readonly library: ResourceLibrary;
@@ -135,6 +161,9 @@ export class ProfileResolver {
   constructor(options: ProfileResolverOptions) {
     this.mojang = options.mojang;
     this.fabric = options.fabric;
+    this.forge = options.forge;
+    this.neoforge = options.neoforge;
+    this.getLoaderInstaller = options.getLoaderInstaller;
     this.modrinth = options.modrinth;
     this.getCurseForge = options.getCurseForge;
     this.library = options.library;
@@ -142,9 +171,23 @@ export class ProfileResolver {
     this.logger = options.logger ?? silentLogger;
   }
 
-  async resolve(profile: Profile, options?: { signal?: AbortSignal }): Promise<ProfileLock> {
+  async resolve(profile: Profile, options?: ResolveOptions): Promise<ProfileLock> {
     const signal = options?.signal;
     const mc = profile.minecraft;
+    const hooks = {
+      signal,
+      onProgress: options?.onProgress
+        ? (progress: { phase?: string; label: string; done?: number; total?: number; bytesDone?: number; bytesTotal?: number }) =>
+            options.onProgress?.({
+              phase: progress.phase ?? 'loader',
+              label: progress.label,
+              done: progress.done,
+              total: progress.total,
+              bytesDone: progress.bytesDone,
+              bytesTotal: progress.bytesTotal,
+            })
+        : undefined,
+    };
 
     // 1. 原版版本 JSON
     const { json: vanillaJson, entry: versionEntry } = await this.mojang.getVersionJson(mc, { signal });
@@ -160,6 +203,8 @@ export class ProfileResolver {
     let loaderProfile: VersionJson | null = null;
     let loaderProfileRaw: string | null = null;
     let loaderVersion: string | undefined;
+    /** Forge / NeoForge 安装器输出目录（用于把本地生成的库入库） */
+    let loaderInstallDir: string | null = null;
     switch (profile.loader.type) {
       case 'vanilla':
         break;
@@ -171,16 +216,28 @@ export class ProfileResolver {
         loaderProfileRaw = result.raw;
         break;
       }
-      case 'forge':
-      case 'neoforge':
-        throw new LauncherError(`${loaderDisplayName(profile.loader.type)} 加载器尚未支持`, {
-          code: 'LOADER_NOT_IMPLEMENTED',
-          suggestion: '当前版本请使用 Fabric 或原版；Forge / NeoForge 支持计划在后续版本中加入。',
-        });
+      case 'forge': {
+        loaderVersion = profile.loader.version?.trim() || (await this.forge.defaultVersion(mc));
+        await this.forge.assertCompatible(mc, loaderVersion);
+        const installed = await this.getLoaderInstaller().ensureForgeClient(mc, loaderVersion, hooks);
+        loaderProfile = installed.versionJson;
+        loaderProfileRaw = installed.canonicalRaw;
+        loaderInstallDir = installed.installDir;
+        break;
+      }
+      case 'neoforge': {
+        loaderVersion = profile.loader.version?.trim() || (await this.neoforge.defaultVersion(mc));
+        await this.neoforge.assertCompatible(mc, loaderVersion);
+        const installed = await this.getLoaderInstaller().ensureNeoForgeClient(mc, loaderVersion, hooks);
+        loaderProfile = installed.versionJson;
+        loaderProfileRaw = installed.canonicalRaw;
+        loaderInstallDir = installed.installDir;
+        break;
+      }
       default:
         throw new LauncherError(`未知的加载器类型：${String(profile.loader.type)}`, {
           code: 'LOADER_UNKNOWN',
-          suggestion: '请选择原版或 Fabric。',
+          suggestion: '请选择原版、Fabric、Forge 或 NeoForge。',
         });
     }
 
@@ -198,6 +255,14 @@ export class ProfileResolver {
     const natives = [...vanillaRes.natives, ...loaderRes.natives];
     for (const warning of [...vanillaRes.warnings, ...loaderRes.warnings]) {
       this.logger.warn(`[resolve] ${warning}`);
+    }
+    if (loaderInstallDir) {
+      // Forge / NeoForge：安装器已把依赖库（含本地生成的 client/server 分类器 jar）写入安装目录的 libraries/，
+      // 这里逐一校验哈希（如有）并入库到资源库，后续安装/修复即可像普通库一样复用。
+      for (const lib of [...loaderRes.classpath, ...loaderRes.natives]) {
+        await this.ingestLoaderLibrary(loaderInstallDir, lib);
+      }
+      await this.library.saveIndex();
     }
     if (libraries.length === 0) {
       throw new LauncherError(`Minecraft ${mc} 的版本 JSON 没有可用的依赖库`, {
@@ -244,10 +309,10 @@ export class ProfileResolver {
     let loaderProfileSha1: string | undefined;
     if (loaderProfileRaw) {
       loaderProfileSha1 = sha1Hex(loaderProfileRaw);
-      if (!(await this.library.hasObject(loaderProfileSha1))) {
+      if (!(await this.library.hasObject(loaderProfileSha1, Buffer.byteLength(loaderProfileRaw, 'utf8')))) {
         await this.library.putBufferWithHash(Buffer.from(loaderProfileRaw, 'utf8'), loaderProfileSha1, {
           kind: 'loader_profile',
-          name: `fabric-${mc}-${loaderVersion}`,
+          name: `${profile.loader.type}-${mc}-${loaderVersion ?? ''}`,
         });
       }
     }
@@ -285,6 +350,17 @@ export class ProfileResolver {
     return lock;
   }
 
+  /** 解析一组模组需求（供服务端模组等复用；不涉及完整 Profile 解析） */
+  async resolveModRequirements(
+    requirements: Requirement[],
+    kind: ProjectKind,
+    mcVersion: string,
+    loaderType: Profile['loader']['type'],
+    options?: { signal?: AbortSignal },
+  ): Promise<LockedModFile[]> {
+    return this.resolveRequirements(requirements, kind, mcVersion, loaderType, options);
+  }
+
   private async resolveRequirements(
     requirements: Requirement[],
     kind: ProjectKind,
@@ -296,7 +372,7 @@ export class ProfileResolver {
     if (kind === 'mod' && loaderType === 'vanilla') {
       throw new LauncherError('原版配置不能添加模组', {
         code: 'LOADER_REQUIRED',
-        suggestion: '请把配置的加载器改为 Fabric，或移除模组后重试。',
+        suggestion: '请把配置的加载器改为 Fabric / Forge / NeoForge，或移除模组后重试。',
       });
     }
     const projectCache = new Map<string, ModrinthProject>();
@@ -307,10 +383,12 @@ export class ProfileResolver {
     while (queue.length > 0) {
       const item = queue.shift()!;
       const req: Requirement = item.req;
-      const resolved =
-        req.source === 'curseforge'
-          ? await this.resolveCurseForge(req, kind, mcVersion, loaderType, item.dependencyOf, options)
-          : await this.resolveModrinth(req, kind, mcVersion, loaderType, projectCache, item.dependencyOf, options);
+      const resolved: ResolvedRequirement =
+        req.source === 'local'
+          ? this.resolveLocal(req, item.dependencyOf)
+          : req.source === 'curseforge'
+            ? await this.resolveCurseForge(req, kind, mcVersion, loaderType, item.dependencyOf, options)
+            : await this.resolveModrinth(req, kind, mcVersion, loaderType, projectCache, item.dependencyOf, options);
       const lock = resolved.lock;
       const keyById = `${lock.source}:id:${(lock.projectId ?? lock.project).toLowerCase()}`;
       const keyBySlug = `${lock.source}:slug:${lock.project.toLowerCase()}`;
@@ -361,6 +439,94 @@ export class ProfileResolver {
     cache.set(project.id.toLowerCase(), project);
     cache.set(project.slug.toLowerCase(), project);
     return project;
+  }
+
+  /**
+   * 把 Forge / NeoForge 安装器生成的依赖库（<installDir>/libraries/<path>）校验并入库到资源库。
+   * 资源库已有对象时直接复用；本地文件缺失时：有远程地址的留待安装阶段下载（需有哈希），无地址的报可读错误。
+   */
+  private async ingestLoaderLibrary(installDir: string, lib: ResolvedLibraryFile): Promise<void> {
+    const expected = {
+      sha1: lib.sha1?.toLowerCase(),
+      sha256: lib.sha256?.toLowerCase(),
+      sha512: lib.sha512?.toLowerCase(),
+      md5: lib.md5?.toLowerCase(),
+    };
+    const primary = primaryHash(expected);
+    if (primary) {
+      const existing = await this.library.statObject(primary.hash);
+      if (existing.exists && (lib.size === undefined || existing.size === lib.size)) return;
+    }
+    const localFile = path.join(installDir, 'libraries', ...lib.path.split('/'));
+    let buffer: Buffer | null = null;
+    try {
+      buffer = await fsp.readFile(localFile);
+    } catch {
+      buffer = null;
+    }
+    if (!buffer) {
+      if (!lib.url) {
+        throw new LauncherError(`加载器生成的依赖库缺失：${lib.name}`, {
+          code: 'LOADER_LIBRARY_MISSING',
+          suggestion: '请重新解析配置（会重新运行加载器安装器补全文件）；若仍失败请查看 logs/launcher.log。',
+        });
+      }
+      if (!primary) {
+        throw new LauncherError(`依赖库缺少校验哈希，且安装器未在本地生成该文件：${lib.name}`, {
+          code: 'MISSING_HASH',
+          suggestion: '请重新解析配置以重新运行加载器安装器；若仍失败请更换加载器版本。',
+        });
+      }
+      // 安装阶段会从 lib.url 下载并校验哈希
+      return;
+    }
+    const actual = hashBuffer(buffer, ['sha1', 'sha256', 'sha512', 'md5']);
+    for (const algo of ['sha1', 'sha256', 'sha512', 'md5'] as const) {
+      if (expected[algo] && actual[algo] !== expected[algo]) {
+        throw new LauncherError(`加载器依赖库哈希校验失败：${lib.name}（${algo.toUpperCase()} 不一致）`, {
+          code: 'LOADER_LIBRARY_MISMATCH',
+          suggestion: '安装器生成的文件可能与版本 JSON 不一致；请重新解析配置（重新运行安装器），若仍失败请更换加载器版本。',
+          details: { expected: expected[algo], actual: actual[algo] },
+        });
+      }
+    }
+    lib.sha1 = actual.sha1;
+    lib.sha256 = actual.sha256;
+    lib.sha512 = actual.sha512;
+    lib.size = buffer.byteLength;
+    // 注意：必须真正把安装器生成的文件写入 CAS（此前仅 registerObject 会导致安装阶段在资源库中找不到对象）
+    await this.library.addBuffer(buffer, { kind: 'loader_library', name: lib.name, source: 'loader', algo: primary?.algo ?? 'sha1' });
+    await this.library.saveIndex();
+  }
+
+  /** 本地导入文件：直接使用导入时保存的哈希与元数据，不访问网络 */
+  private resolveLocal(req: Requirement, dependencyOf: string | undefined): ResolvedRequirement {
+    const local = req.local;
+    if (!local) {
+      throw new LauncherError(`本地导入条目「${req.title ?? req.project}」缺少文件信息`, {
+        code: 'PROFILE_INVALID',
+        suggestion: '请移除该条目并重新导入本地文件。',
+      });
+    }
+    const lock: LockedModFile = {
+      source: 'local',
+      project: req.project,
+      projectId: local.sha1,
+      title: req.title ?? local.modId ?? local.filename,
+      versionId: local.sha1,
+      versionNumber: local.version ?? 'local',
+      versionType: 'unknown',
+      filename: local.filename,
+      url: '',
+      sha1: local.sha1,
+      sha512: local.sha512,
+      size: local.size,
+      loaders: local.format ? [local.format] : [],
+      mode: 'pinned',
+      local,
+    };
+    if (dependencyOf) lock.dependencyOf = dependencyOf;
+    return { lock };
   }
 
   private async resolveModrinth(

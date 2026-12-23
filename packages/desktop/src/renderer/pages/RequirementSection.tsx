@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import type { ProjectKind, ProjectSearchHit, ProjectVersionsDTO, StabilityChannel } from '../../shared/api';
+import type { ImportInspection, ProjectKind, ProjectSearchHit, ProjectVersionsDTO, StabilityChannel } from '../../shared/api';
 import type { LauncherConfig, LockedModFile, Profile, Requirement } from '@lumen/core';
 import { call, formatTime, loaderTypeLabel, newJobId, versionTypeTone } from '../lib';
 import { Badge, Spinner, useToast } from '../ui';
+import { LocalImportDialog } from '../LocalImportDialog';
 
 export function requirementProjectMatch(req: { source: string; project: string; projectId?: string }, item: { source: string; project: string; projectId?: string }): boolean {
   if (req.source !== item.source) return false;
@@ -31,6 +32,8 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
   const [actionBusy, setActionBusy] = useState<number | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<number | null>(null);
+  const [importPreview, setImportPreview] = useState<{ filePath: string; filename: string; inspection: ImportInspection } | null>(null);
+  const [importPicking, setImportPicking] = useState(false);
 
   const findUserLock = (req: Requirement): LockedModFile | undefined =>
     userLocked.find((item) => requirementProjectMatch(req, item) && (req.mode !== 'pinned' || !req.pinnedVersionId || item.versionId === req.pinnedVersionId || true));
@@ -101,6 +104,54 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
     }
   };
 
+  const pickLocalImport = async () => {
+    setImportPicking(true);
+    try {
+      const filePath = await call<string | null>('dialog.pickFile', {
+        title: isMod ? '选择要导入的模组文件' : '选择要导入的资源包文件',
+        filters: isMod
+          ? [
+              { name: '模组文件', extensions: ['jar', 'zip'] },
+              { name: '所有文件', extensions: ['*'] },
+            ]
+          : [
+              { name: '资源包文件', extensions: ['zip', 'mcpack'] },
+              { name: '所有文件', extensions: ['*'] },
+            ],
+      });
+      if (!filePath) return;
+      const preview = await call<{ inspection: ImportInspection; filePath: string; filename: string }>('profiles.inspectImport', {
+        id: profile.id,
+        kind,
+        filePath,
+      });
+      setImportPreview(preview);
+    } catch (error) {
+      toast.error(error, '检查本地文件失败');
+    } finally {
+      setImportPicking(false);
+    }
+  };
+
+  const confirmLocalImport = async (force: boolean) => {
+    if (!importPreview) return;
+    try {
+      await call<Profile>('profiles.importFile', {
+        id: profile.id,
+        kind,
+        filePath: importPreview.filePath,
+        force,
+        jobId: `import-${newJobId()}`,
+      });
+      toast.success(force ? `已强制导入「${importPreview.filename}」（不兼容文件）` : `已导入「${importPreview.filename}」`);
+      setImportPreview(null);
+    } catch (error) {
+      toast.error(error, `导入${title}失败`);
+    } finally {
+      await onReload();
+    }
+  };
+
   const attachedDeps = new Set<string>();
   for (const req of requirements) {
     const lock = findUserLock(req);
@@ -126,11 +177,16 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
               : '资源包按 MC 版本匹配，不区分加载器；同样支持自动选择与手动覆盖。'}
           </div>
         </div>
-        <button className="btn btn-primary btn-small" onClick={() => setShowAdd((v) => !v)} disabled={vanillaBlocked} data-testid={`add-${kind}-btn`} title={vanillaBlocked ? '原版配置不能添加模组' : undefined}>
-          {showAdd ? '收起' : `+ 添加${title}`}
-        </button>
+        <div className="inline-row">
+          <button className="btn btn-small" onClick={() => void pickLocalImport()} disabled={vanillaBlocked || importPicking} data-testid={`import-local-${kind}-btn`} title={vanillaBlocked ? '原版配置不能导入模组' : '从本地文件导入，导入前会检查版本/加载器兼容性'}>
+            {importPicking ? '检查中…' : `从本地文件导入${isMod ? '模组' : '资源包'}`}
+          </button>
+          <button className="btn btn-primary btn-small" onClick={() => setShowAdd((v) => !v)} disabled={vanillaBlocked} data-testid={`add-${kind}-btn`} title={vanillaBlocked ? '原版配置不能添加模组' : undefined}>
+            {showAdd ? '收起' : `+ 添加${title}`}
+          </button>
+        </div>
       </div>
-      {vanillaBlocked ? <div className="banner banner-info">原版配置不能添加模组。请先在“游戏与加载器”中把加载器改为 Fabric。</div> : null}
+      {vanillaBlocked ? <div className="banner banner-info">原版配置不能添加模组。请先在“游戏与加载器”中把加载器改为 Fabric / Forge / NeoForge。</div> : null}
 
       {showAdd && !vanillaBlocked ? <AddRequirementPanel kind={kind} profile={profile} config={config} onAdd={addRequirement} onClose={() => setShowAdd(false)} /> : null}
 
@@ -152,6 +208,8 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                       <span className="req-title">{req.title ?? lock?.title ?? req.project}</span>
                       <span className="req-slug">{req.project}</span>
                       {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
+                      {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
+                      {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
                     </div>
                     <div className="req-status">
                       {lock ? (
@@ -161,7 +219,11 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                             {lock.versionNumber}
                           </span>
                           <Badge tone={versionTypeTone(lock.versionType)}>{lock.versionType}</Badge>
-                          <Badge tone={lock.mode === 'pinned' ? 'purple' : 'blue'}>{lock.mode === 'pinned' ? '手动固定' : `自动 · ${lock.channel ?? 'release'} 通道`}</Badge>
+                          {req.source === 'local' ? (
+                            <Badge tone="purple">本地文件</Badge>
+                          ) : (
+                            <Badge tone={lock.mode === 'pinned' ? 'purple' : 'blue'}>{lock.mode === 'pinned' ? '手动固定' : `自动 · ${lock.channel ?? 'release'} 通道`}</Badge>
+                          )}
                           <span className="req-file mono" title={lock.filename}>
                             {lock.filename}
                           </span>
@@ -170,11 +232,18 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                         <span className="muted">{profile.locked ? '未解析到匹配版本（见错误提示，可展开手动覆盖）' : '尚未解析'}</span>
                       )}
                     </div>
+                    {req.source === 'local' && req.local?.allowIncompatible ? (
+                      <div className="req-local-reasons">
+                        导入时版本检查未通过，已由用户强制导入{req.local.reasons && req.local.reasons.length > 0 ? `：${req.local.reasons.join('；')}` : ''}。启动时若确实不匹配将由游戏/加载器报错。
+                      </div>
+                    ) : null}
                   </div>
                   <div className="req-actions">
-                    <button className="btn btn-small" onClick={() => toggleVersions(index, req)} disabled={busy} data-testid={`override-toggle-${kind}-${index}`}>
-                      {isOpen ? '收起 ▴' : '手动覆盖 ▾'}
-                    </button>
+                    {req.source === 'local' ? null : (
+                      <button className="btn btn-small" onClick={() => toggleVersions(index, req)} disabled={busy} data-testid={`override-toggle-${kind}-${index}`}>
+                        {isOpen ? '收起 ▴' : '手动覆盖 ▾'}
+                      </button>
+                    )}
                     <button className="btn btn-small btn-ghost-danger" onClick={() => setConfirmRemove(index)} disabled={busy} data-testid={`remove-${kind}-${index}`}>
                       移除
                     </button>
@@ -291,6 +360,14 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
         </div>
       )}
 
+      {importPreview ? (
+        <LocalImportDialog
+          targetLabel={`配置「${profile.name}」（MC ${profile.minecraft} · ${loaderTypeLabel(profile.loader.type)}）`}
+          inspection={importPreview.inspection}
+          onCancel={() => setImportPreview(null)}
+          onConfirm={confirmLocalImport}
+        />
+      ) : null}
       {confirmRemove !== null ? (
         <div className="inline-confirm" data-testid={`confirm-remove-${kind}`}>
           <span>

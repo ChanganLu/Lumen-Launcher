@@ -1,16 +1,49 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { JobProgress, ServerBuildSummary, ServerDetails, ServerType } from '../../shared/api';
-import { call, formatBytes, formatTime, newJobId, shortHash } from '../lib';
-import { Badge, Modal, ProgressBar, Spinner, useToast } from '../ui';
+import type { ImportInspection, JobProgress, Requirement, ServerBuildSummary, ServerDetails, ServerType } from '../../shared/api';
+import { call, formatBytes, formatTime, loaderTypeLabel, newJobId, shortHash } from '../lib';
+import { Badge, ConfirmDialog, Modal, ProgressBar, Spinner, useToast } from '../ui';
+import { LocalImportDialog } from '../LocalImportDialog';
 
-const SERVER_TYPE_LABELS: Record<string, string> = { paper: 'Paper', purpur: 'Purpur', vanilla: 'Vanilla 原版' };
+const SERVER_TYPE_INFO: { id: ServerType; label: string; buildLabel: string; supportsMods: boolean }[] = [
+  { id: 'paper', label: 'Paper', buildLabel: '构建号', supportsMods: false },
+  { id: 'purpur', label: 'Purpur', buildLabel: '构建号', supportsMods: false },
+  { id: 'fabric', label: 'Fabric', buildLabel: 'Fabric 加载器版本', supportsMods: true },
+  { id: 'forge', label: 'Forge', buildLabel: 'Forge 版本', supportsMods: true },
+  { id: 'neoforge', label: 'NeoForge', buildLabel: 'NeoForge 版本', supportsMods: true },
+  { id: 'vanilla', label: 'Vanilla 原版', buildLabel: '', supportsMods: false },
+];
+const SERVER_TYPE_LABELS: Record<string, string> = Object.fromEntries(SERVER_TYPE_INFO.map((t) => [t.id, t.label]));
+const SERVER_TYPE_DESCRIPTIONS: Record<string, string> = {
+  paper: '高性能插件服务端（PaperMC Fill v3 API，校验 SHA256）',
+  purpur: '基于 Paper 的可配置服务端（Purpur API，校验 MD5）',
+  fabric: 'Fabric 服务端（官方安装器，支持模组）',
+  forge: 'Forge 服务端（官方安装器，支持模组）',
+  neoforge: 'NeoForge 服务端（官方安装器 / 镜像改写，支持模组）',
+  vanilla: 'Mojang 官方服务端（校验 SHA1）',
+};
 const EULA_URL = 'https://aka.ms/MinecraftEULA';
+
+function typeInfo(type: ServerType) {
+  return SERVER_TYPE_INFO.find((t) => t.id === type) ?? SERVER_TYPE_INFO[0]!;
+}
+
+function commandFor(server: ServerDetails): string {
+  const mem = (server.javaMajor ?? 21) >= 25 ? 4096 : 2048;
+  if (server.launch.kind === 'args') {
+    const isWin = /win/i.test(server.launch.winArgsFile ?? '') || !server.launch.unixArgsFile;
+    const argsFile = isWin ? server.launch.winArgsFile : server.launch.unixArgsFile;
+    return `java -Xms512M -Xmx${mem}M @user_jvm_args.txt @${argsFile} nogui`;
+  }
+  return `java -Xms512M -Xmx${mem}M -jar ${server.launch.jarFile} nogui`;
+}
 
 export function ServersPage({ progressMap }: { progressMap: Record<string, JobProgress> }) {
   const toast = useToast();
   const [servers, setServers] = useState<ServerDetails[] | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [eulaTarget, setEulaTarget] = useState<ServerDetails | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ServerDetails | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [expandedCmd, setExpandedCmd] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
@@ -34,11 +67,6 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
     }
   };
 
-  const commandFor = (server: ServerDetails): string => {
-    const mem = (server.javaMajor ?? 21) >= 25 ? 4096 : 2048;
-    return `java -Xms512M -Xmx${mem}M -jar ${server.jar.filename} nogui`;
-  };
-
   const copyCommand = async (server: ServerDetails) => {
     const command = `cd "${server.dir}" && ${commandFor(server)}`;
     try {
@@ -46,6 +74,21 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
       toast.success('已复制启动命令到剪贴板');
     } catch {
       setExpandedCmd(server.id);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await call<{ id: string }>('servers.delete', { id: deleteTarget.id, confirmed: true });
+      toast.success(`已删除服务端「${deleteTarget.name}」（资源库中的共享对象未被删除）`);
+      setDeleteTarget(null);
+      await reload();
+    } catch (error) {
+      toast.error(error, '删除服务端失败');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -73,59 +116,83 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
         <div className="card">
           <div className="empty-state">
             <div className="empty-title">还没有服务端实例</div>
-            <div className="empty-hint">支持 Paper（Fill v3 API）、Purpur 与 Vanilla。点击“新建服务端”，选择版本后将自动下载并校验对应服务端 Jar。</div>
+            <div className="empty-hint">支持 Paper、Purpur、Fabric、Forge、NeoForge 与 Vanilla。点击“新建服务端”，选择类型与版本后将自动下载并校验对应服务端文件；Fabric/Forge/NeoForge 服务端还支持添加 Modrinth / CurseForge 模组与本地导入模组。</div>
           </div>
         </div>
       ) : (
         <div className="server-grid">
-          {servers.map((server) => (
-            <div className="card server-card" key={server.id} data-testid={`server-card-${server.id}`}>
-              <div className="server-head">
-                <div>
-                  <div className="server-name">{server.name}</div>
-                  <div className="server-id mono">{server.id}</div>
+          {servers.map((server) => {
+            const info = typeInfo(server.type);
+            return (
+              <div className="card server-card" key={server.id} data-testid={`server-card-${server.id}`}>
+                <div className="server-head">
+                  <div>
+                    <div className="server-name">{server.name}</div>
+                    <div className="server-id mono">{server.id}</div>
+                  </div>
+                  <div className="server-badges">
+                    <Badge tone="blue">{SERVER_TYPE_LABELS[server.type] ?? server.type}</Badge>
+                    <Badge>MC {server.minecraft}</Badge>
+                    {server.loaderVersion ? <Badge>加载器 {server.loaderVersion}</Badge> : <Badge>构建 #{server.build}</Badge>}
+                    {info.supportsMods ? <Badge tone="purple">模组 {server.mods.length}</Badge> : null}
+                    {server.eulaState === 'accepted' ? (
+                      <Badge tone="green">EULA 已同意</Badge>
+                    ) : server.eulaState === 'declined' ? (
+                      <Badge tone="amber">EULA 未同意（eula=false）</Badge>
+                    ) : (
+                      <Badge tone="amber">缺少 eula.txt</Badge>
+                    )}
+                  </div>
                 </div>
-                <div className="server-badges">
-                  <Badge tone="blue">{SERVER_TYPE_LABELS[server.type] ?? server.type}</Badge>
-                  <Badge>MC {server.minecraft}</Badge>
-                  <Badge>构建 #{server.build}</Badge>
-                  {server.eulaState === 'accepted' ? (
-                    <Badge tone="green">EULA 已同意</Badge>
-                  ) : server.eulaState === 'declined' ? (
-                    <Badge tone="amber">EULA 未同意（eula=false）</Badge>
+                <div className="server-meta">
+                  {server.launch.kind === 'jar' ? (
+                    <div>
+                      <span className="kv-label">Jar</span> <span className="mono">{server.launch.jarFile}</span>
+                      {server.jar ? (
+                        <>
+                          {' '}
+                          · {formatBytes(server.jar.size)}
+                          {server.hashes ? ` · ${server.hashes.algo} ${shortHash(server.hashes.primary, 16)}` : ''}
+                        </>
+                      ) : (
+                        <> · 由安装器生成</>
+                      )}
+                    </div>
                   ) : (
-                    <Badge tone="amber">缺少 eula.txt</Badge>
+                    <div>
+                      <span className="kv-label">启动参数</span> <span className="mono">@{server.launch.winArgsFile}</span>
+                      <span className="muted small">（Linux/macOS 用 @{server.launch.unixArgsFile}）</span>
+                    </div>
                   )}
+                  <div>
+                    <span className="kv-label">目录</span> <span className="mono">{server.dir}</span>
+                  </div>
+                  <div>
+                    <span className="kv-label">Java</span> 需要 Java {server.javaMajor ?? '（请参考对应版本要求）'}+ · 创建于 {formatTime(server.createdAt)}
+                    {server.eulaAcceptedAt ? ` · 同意 EULA 于 ${formatTime(server.eulaAcceptedAt)}` : ''}
+                  </div>
                 </div>
-              </div>
-              <div className="server-meta">
-                <div>
-                  <span className="kv-label">Jar</span> <span className="mono">{server.jar.filename}</span> · {formatBytes(server.jar.size)} · {server.hashes.algo} {shortHash(server.hashes.primary, 16)}
-                </div>
-                <div>
-                  <span className="kv-label">目录</span> <span className="mono">{server.dir}</span>
-                </div>
-                <div>
-                  <span className="kv-label">Java</span> 需要 Java {server.javaMajor ?? '（请参考对应版本要求）'}+ · 创建于 {formatTime(server.createdAt)}
-                  {server.eulaAcceptedAt ? ` · 同意 EULA 于 ${formatTime(server.eulaAcceptedAt)}` : ''}
-                </div>
-              </div>
-              <div className="server-actions">
-                <button className="btn btn-small" onClick={() => void openDir(server)}>
-                  打开目录
-                </button>
-                <button className="btn btn-small" onClick={() => void copyCommand(server)}>
-                  复制启动命令
-                </button>
-                {expandedCmd === server.id ? <code className="inline-command">{commandFor(server)}</code> : null}
-                {server.eulaState !== 'accepted' ? (
-                  <button className="btn btn-small btn-primary" onClick={() => setEulaTarget(server)} data-testid={`accept-eula-${server.id}`}>
-                    同意 EULA…
+                <div className="server-actions">
+                  <button className="btn btn-small" onClick={() => void openDir(server)}>
+                    打开目录
                   </button>
-                ) : null}
+                  <button className="btn btn-small" onClick={() => void copyCommand(server)}>
+                    复制启动命令
+                  </button>
+                  {expandedCmd === server.id ? <code className="inline-command">{commandFor(server)}</code> : null}
+                  {server.eulaState !== 'accepted' ? (
+                    <button className="btn btn-small btn-primary" onClick={() => setEulaTarget(server)} data-testid={`accept-eula-${server.id}`}>
+                      同意 EULA…
+                    </button>
+                  ) : null}
+                  <button className="btn btn-small btn-ghost-danger" onClick={() => setDeleteTarget(server)} data-testid={`delete-server-${server.id}`}>
+                    删除服务端…
+                  </button>
+                </div>
+                {info.supportsMods ? <ServerModsPanel server={server} progressMap={progressMap} onReload={reload} /> : null}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -135,7 +202,8 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
           onClose={() => setShowCreate(false)}
           onCreated={async (server, typeLabel) => {
             setShowCreate(false);
-            toast.success(`已创建服务端「${server.name}」（${typeLabel} ${server.minecraft} #${server.build}）。eula.txt 当前为 eula=false，等待你显式确认 EULA。`);
+            const ver = server.loaderVersion ? `加载器 ${server.loaderVersion}` : `#${server.build}`;
+            toast.success(`已创建服务端「${server.name}」（${typeLabel} ${server.minecraft} ${ver}）。eula.txt 当前为 eula=false，等待你显式确认 EULA。`);
             await reload();
           }}
         />
@@ -150,6 +218,254 @@ export function ServersPage({ progressMap }: { progressMap: Record<string, JobPr
             toast.success(`已为用户「${server.name}」写入 eula=true`);
             await reload();
           }}
+        />
+      ) : null}
+
+      {deleteTarget ? (
+        <ConfirmDialog
+          title={`删除服务端：${deleteTarget.name}`}
+          cancelLabel="取消"
+          confirmLabel="确认删除服务端"
+          danger
+          busy={deleting}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => void confirmDelete()}
+          message={
+            <div className="form-grid">
+              <div className="banner banner-warn">
+                将<strong>递归删除</strong>服务端实例目录（包括世界存档、server.properties、eula.txt、已安装的库与模组文件）：
+                <div className="mono small">{deleteTarget.dir}</div>
+              </div>
+              <div className="muted small">内容寻址资源库（library/objects）中的共享对象不会被删除；其它服务端与客户端实例不受影响。此操作不可撤销。</div>
+            </div>
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ServerModsPanel({
+  server,
+  progressMap,
+  onReload,
+}: {
+  server: ServerDetails;
+  progressMap: Record<string, JobProgress>;
+  onReload: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [slug, setSlug] = useState('');
+  const [source, setSource] = useState<'modrinth' | 'curseforge'>('modrinth');
+  const [channel, setChannel] = useState<'release' | 'beta' | 'alpha'>('release');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [importPreview, setImportPreview] = useState<{ filePath: string; filename: string; inspection: ImportInspection } | null>(null);
+  const progress = jobId ? progressMap[jobId] : undefined;
+
+  const addMod = async () => {
+    const project = slug.trim();
+    if (!project) return;
+    const id = `srvmod-${newJobId()}`;
+    setJobId(id);
+    setBusy('add');
+    try {
+      const input: Partial<Requirement> = { source, project, mode: 'auto', channel };
+      await call<ServerDetails>('servers.addMod', { id: server.id, input, jobId: id });
+      toast.success(`已添加模组「${project}」并安装到服务端 mods/`);
+      setSlug('');
+      await onReload();
+    } catch (error) {
+      toast.error(error, '添加服务端模组失败');
+    } finally {
+      setBusy(null);
+      setJobId(null);
+    }
+  };
+
+  const removeMod = async (index: number) => {
+    const target = server.mods[index];
+    const id = `srvmod-${newJobId()}`;
+    setJobId(id);
+    setBusy(`remove-${index}`);
+    try {
+      await call<ServerDetails>('servers.removeMod', { id: server.id, index, jobId: id });
+      toast.info(`已移除模组「${target?.title ?? target?.project ?? index}」并清理对应文件`);
+      await onReload();
+    } catch (error) {
+      toast.error(error, '移除服务端模组失败');
+    } finally {
+      setBusy(null);
+      setJobId(null);
+    }
+  };
+
+  const pickLocalMod = async () => {
+    setPicking(true);
+    try {
+      const filePath = await call<string | null>('dialog.pickFile', {
+        title: '选择要导入服务端的模组文件',
+        filters: [
+          { name: '模组文件', extensions: ['jar', 'zip'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (!filePath) return;
+      const inspection = await call<ImportInspection>('servers.inspectMod', { id: server.id, filePath });
+      setImportPreview({ filePath, filename: inspection.filename, inspection });
+    } catch (error) {
+      toast.error(error, '检查本地模组失败');
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const confirmLocalImport = async (force: boolean) => {
+    if (!importPreview) return;
+    const id = `srvmod-${newJobId()}`;
+    setJobId(id);
+    setBusy('import');
+    try {
+      await call('servers.importMod', { id: server.id, filePath: importPreview.filePath, force, jobId: id });
+      toast.success(force ? `已强制导入不兼容模组「${importPreview.filename}」` : `已导入本地模组「${importPreview.filename}」`);
+      setImportPreview(null);
+      await onReload();
+    } catch (error) {
+      toast.error(error, '导入服务端模组失败');
+    } finally {
+      setBusy(null);
+      setJobId(null);
+    }
+  };
+
+  const mainLocked = (req: Requirement) =>
+    server.lockedMods.find(
+      (m) => !m.dependencyOf && (m.project === req.project || (req.projectId && m.projectId === req.projectId) || (req.title && m.title === req.title)),
+    );
+  const attachedDeps = new Set<string>();
+  for (const req of server.mods) {
+    const lock = mainLocked(req);
+    if (!lock) continue;
+    for (const dep of server.lockedMods) {
+      if (dep.dependencyOf && dep.dependencyOf.toLowerCase() === lock.project.toLowerCase()) attachedDeps.add(dep.projectId ?? dep.project);
+    }
+  }
+  const looseDeps = server.lockedMods.filter((m) => m.dependencyOf && !attachedDeps.has(m.projectId ?? m.project));
+
+  return (
+    <div className="server-mods" data-testid={`server-mods-${server.id}`}>
+      <div className="server-mods-head">
+        <strong>服务端模组</strong>
+        <span className="muted small">
+          仅支持 Fabric / Forge / NeoForge 服务端；模组文件会下载、校验并复制到 <span className="mono">mods/</span>
+        </span>
+      </div>
+      {server.mods.length === 0 ? (
+        <div className="muted small">还没有添加模组。</div>
+      ) : (
+        <div className="req-list">
+          {server.mods.map((req, index) => {
+            const lock = mainLocked(req);
+            const deps = lock ? server.lockedMods.filter((m) => m.dependencyOf && m.dependencyOf.toLowerCase() === lock.project.toLowerCase()) : [];
+            return (
+              <div className="req-item" key={`${req.source}:${req.project}:${index}`} data-testid={`server-mod-${server.id}-${index}`}>
+                <div className="req-row">
+                  <div className="req-main">
+                    <div className="req-title-line">
+                      <span className="req-title">{req.title ?? lock?.title ?? req.project}</span>
+                      <span className="req-slug">{req.project}</span>
+                      {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
+                      {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
+                      {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
+                    </div>
+                    <div className="req-status">
+                      {lock ? (
+                        <>
+                          <span className="req-arrow">→</span>
+                          <span className="resolved-version">{lock.versionNumber}</span>
+                          <Badge tone={lock.versionType === 'release' ? 'green' : lock.versionType === 'unknown' ? 'default' : 'amber'}>{lock.versionType}</Badge>
+                          <span className="req-file mono" title={lock.filename}>
+                            {lock.filename}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="muted">未解析到匹配版本</span>
+                      )}
+                    </div>
+                    {req.source === 'local' && req.local?.allowIncompatible ? (
+                      <div className="req-local-reasons">
+                        导入时版本检查未通过，已由用户强制导入{req.local.reasons && req.local.reasons.length > 0 ? `：${req.local.reasons.join('；')}` : ''}。服务端启动时若确实不匹配将由游戏/加载器报错。
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="req-actions">
+                    <button className="btn btn-small btn-ghost-danger" onClick={() => void removeMod(index)} disabled={busy !== null} data-testid={`remove-server-mod-${server.id}-${index}`}>
+                      {busy === `remove-${index}` ? '移除中…' : '移除'}
+                    </button>
+                  </div>
+                </div>
+                {deps.map((dep) => (
+                  <div className="dep-row" key={`${dep.projectId ?? dep.project}:${dep.versionId}`}>
+                    <span className="dep-mark">└ 必需依赖</span>
+                    <span className="dep-title">{dep.title}</span>
+                    <span className="req-arrow">→</span>
+                    <span className="resolved-version">{dep.versionNumber}</span>
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+          {looseDeps.length > 0 ? (
+            <div className="loose-deps">
+              <div className="loose-deps-title">其它自动依赖</div>
+              {looseDeps.map((dep) => (
+                <div className="dep-row" key={`${dep.projectId ?? dep.project}:${dep.versionId}`}>
+                  <span className="dep-mark">└ {dep.dependencyOf} 的依赖</span>
+                  <span className="dep-title">{dep.title}</span>
+                  <span className="req-arrow">→</span>
+                  <span className="resolved-version">{dep.versionNumber}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      )}
+      <div className="inline-row">
+        <select className="select" value={source} onChange={(e) => setSource(e.target.value as 'modrinth' | 'curseforge')} disabled={busy !== null} aria-label="模组来源">
+          <option value="modrinth">Modrinth</option>
+          <option value="curseforge">CurseForge</option>
+        </select>
+        <input
+          className="input grow"
+          value={slug}
+          onChange={(e) => setSlug(e.target.value)}
+          placeholder={source === 'modrinth' ? '输入 Modrinth 项目名（slug），例如 fabric-api / lithium' : '输入 CurseForge slug 或 modId（需在设置中配置 API Key）'}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void addMod();
+          }}
+          disabled={busy !== null}
+          data-testid={`server-mod-input-${server.id}`}
+        />
+        <select className="select" value={channel} onChange={(e) => setChannel(e.target.value as 'release' | 'beta' | 'alpha')} disabled={busy !== null} title="自动选择的版本通道">
+          <option value="release">仅 release</option>
+          <option value="beta">含 beta</option>
+          <option value="alpha">含 alpha</option>
+        </select>
+        <button className="btn btn-primary btn-small" onClick={() => void addMod()} disabled={busy !== null || !slug.trim()} data-testid={`server-mod-add-${server.id}`}>
+          {busy === 'add' ? '解析并安装中…' : '添加模组'}
+        </button>
+        <button className="btn btn-small" onClick={() => void pickLocalMod()} disabled={busy !== null || picking} data-testid={`server-mod-import-${server.id}`}>
+          {picking ? '检查中…' : '导入本地模组…'}
+        </button>
+      </div>
+      {progress ? <ProgressBar progress={progress} /> : null}
+      {importPreview ? (
+        <LocalImportDialog
+          targetLabel={`服务端「${server.name}」（${loaderTypeLabel(server.type)} ${server.loaderVersion ?? server.minecraft} · MC ${server.minecraft}）`}
+          inspection={importPreview.inspection}
+          onCancel={() => setImportPreview(null)}
+          onConfirm={confirmLocalImport}
         />
       ) : null}
     </div>
@@ -178,6 +494,7 @@ function CreateServerDialog({
   const [creating, setCreating] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
   const progress = jobId ? progressMap[jobId] : undefined;
+  const info = typeInfo(type);
 
   useEffect(() => {
     let cancelled = false;
@@ -219,7 +536,7 @@ function CreateServerDialog({
       .catch((error) => {
         if (!cancelled) {
           setBuilds([]);
-          toast.error(error, '获取构建列表失败');
+          toast.error(error, '获取构建/加载器版本列表失败');
         }
       })
       .finally(() => {
@@ -248,10 +565,13 @@ function CreateServerDialog({
     }
   };
 
+  const isLoaderType = type === 'fabric' || type === 'forge' || type === 'neoforge';
+  const preferredBuild = builds?.find((b) => b.channel === 'RECOMMENDED' || b.channel === 'STABLE') ?? builds?.[0];
+
   return (
     <Modal
       title="新建服务端"
-      width={620}
+      width={640}
       onClose={onClose}
       footer={
         <>
@@ -259,7 +579,7 @@ function CreateServerDialog({
             取消
           </button>
           <button className="btn btn-primary" onClick={() => void submit()} disabled={creating || !name.trim() || !mcVersion} data-testid="create-server-submit">
-            {creating ? '正在下载并校验…' : '创建服务端'}
+            {creating ? (isLoaderType ? '正在运行安装器（可能需要几分钟）…' : '正在下载并校验…') : '创建服务端'}
           </button>
         </>
       }
@@ -273,10 +593,13 @@ function CreateServerDialog({
           <label className="field">
             <span className="field-label">服务端类型</span>
             <select className="select" value={type} onChange={(e) => setType(e.target.value as ServerType)} data-testid="server-type-select">
-              <option value="paper">Paper（Fill v3 API，校验 SHA256）</option>
-              <option value="purpur">Purpur（校验 MD5）</option>
-              <option value="vanilla">Vanilla 原版（Mojang，校验 SHA1）</option>
+              {SERVER_TYPE_INFO.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
             </select>
+            <span className="field-hint">{SERVER_TYPE_DESCRIPTIONS[type]}</span>
           </label>
           <label className="field">
             <span className="field-label">Minecraft 版本</span>
@@ -293,20 +616,22 @@ function CreateServerDialog({
         </div>
         {type !== 'vanilla' ? (
           <label className="field">
-            <span className="field-label">构建号</span>
+            <span className="field-label">{info.buildLabel}</span>
             <select className="select" value={build} onChange={(e) => setBuild(e.target.value)} disabled={buildsLoading || !builds || builds.length === 0} data-testid="server-build-select">
               <option value="">
-                最新{builds && builds.length > 0 ? `（${builds[0]?.channel === 'STABLE' || builds[0]?.channel ? (builds.find((b) => b.channel === 'STABLE') ?? builds[0])?.build : builds[0]?.build}）` : ''}
+                {isLoaderType ? '自动' : '最新'}
+                {preferredBuild ? `（${preferredBuild.build}${preferredBuild.channel ? ` · ${preferredBuild.channel}` : ''}）` : ''}
               </option>
-              {(builds ?? []).slice(0, 40).map((b) => (
+              {(builds ?? []).slice(0, 60).map((b) => (
                 <option key={b.build} value={b.build}>
-                  #{b.build}
+                  {isLoaderType ? b.build : `#${b.build}`}
                   {b.channel ? `（${b.channel}）` : ''}
                 </option>
               ))}
             </select>
-            {buildsLoading ? <span className="field-hint">正在获取构建列表…</span> : null}
-            {builds && builds.length === 0 && !buildsLoading ? <span className="field-hint field-hint-error">该版本没有可用的构建。</span> : null}
+            {buildsLoading ? <span className="field-hint">正在获取{info.buildLabel}列表…</span> : null}
+            {builds && builds.length === 0 && !buildsLoading ? <span className="field-hint field-hint-error">该版本没有可用的{info.buildLabel}。</span> : null}
+            {isLoaderType ? <span className="field-hint">首次创建会运行官方安装器下载依赖库（NeoForge 在官方源不可达时自动改写为 BMCLAPI 镜像）。</span> : null}
           </label>
         ) : null}
         {progress ? <ProgressBar progress={progress} /> : null}
@@ -368,4 +693,3 @@ function EulaDialog({ server, onClose, onAccepted }: { server: ServerDetails; on
     </Modal>
   );
 }
-
