@@ -97,6 +97,31 @@ export function loaderTypeLabel(type: string): string {
   }
 }
 
+export const MOD_SIDE_LABELS: Record<string, string> = {
+  client: '仅客户端',
+  server: '仅服务端',
+  both: '客户端 + 服务端',
+  unknown: '未知',
+};
+
+export function modSideLabel(side: string | undefined | null): string {
+  if (!side) return '未知';
+  return MOD_SIDE_LABELS[side] ?? side;
+}
+
+export function modSideTone(side: string | undefined | null): 'blue' | 'purple' | 'green' | 'default' {
+  switch (side) {
+    case 'client':
+      return 'blue';
+    case 'server':
+      return 'purple';
+    case 'both':
+      return 'green';
+    default:
+      return 'default';
+  }
+}
+
 export function versionTypeTone(type: string): 'green' | 'amber' | 'red' | 'default' {
   switch (type) {
     case 'release':

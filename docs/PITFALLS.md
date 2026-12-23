@@ -155,3 +155,28 @@
   - 无法识别的 jar/zip（没有 `fabric.mod.json` / `quilt.mod.json` / `mods.toml` / `neoforge.mods.toml` / `mcmod.info` / `pack.mcmeta`）按不兼容处理并给出原因，避免把任意文件当作模组导入。
   - 强制导入不修改兼容性结论，只在 `local` 元数据中记录 `allowIncompatible: true` 与 `reasons`；启动时启动器在日志/UI 输出警告，但不会阻止启动；真正是否崩溃由游戏/加载器决定。资源包不受“原版配置不能添加模组”的限制；模组在 vanilla 配置下直接拒绝（`LOADER_REQUIRED`）。
   - 本地条目 `source:'local'`、`project:'local:<modId|baseName>'`、`pinnedVersionId=sha1`，同一 modId 再次导入会被重复检查拦截（`DUPLICATE_REQUIREMENT`）；需先移除旧条目。本地条目在 UI 中隐藏远端“手动覆盖”按钮。
+## 25. 模组适用侧（client/server/both/unknown）：元数据来源有限、旧资源库对象缺字段
+
+- **背景/需求**：有些模组仅客户端、有些仅服务端、有些双端，需要在资源库中标注（含“未知”），并用于导入时提示/拒绝。
+- **机制与限制**：
+  - Fabric 的 `fabric.mod.json` 有标准 `environment` 字段：`client` / `server` / `*`（缺失按 `*` 双端处理）；Quilt 的 `quilt.mod.json` 可能在 `minecraft.environment` 或 `environment`；旧版 `mcmod.info` 偶有 `clientSideOnly` / `serverSideOnly` 布尔字段。
+  - **Forge / NeoForge 的 `mods.toml` / `neoforge.mods.toml` 没有模组级适用侧字段**：`[[dependencies.*]]` 里的 `side="CLIENT"/"SERVER"` 是该依赖项的要求侧，不代表模组自身；不要用它推断模组侧（早期误以为可推断会大量标错）。因此本地/未知来源的 Forge/NeoForge 模组只能标 `unknown`。
+  - Modrinth API 项目对象带 `client_side` / `server_side`（`required` / `optional` / `unsupported`）：两侧都支持（required 或 optional）→ `both`；仅一侧支持 → `client` / `server`；两侧都 unsupported 或缺失 → `unknown`。解析 Modrinth 模组时把该侧写入锁文件 `LockedModFile.side`，安装登记资源库对象时带入。
+  - 旧版本入库的模组对象没有 `side/modId/version/format`。`LibraryObjectMeta` 扩展后，`registerObject` 的合并逻辑必须“仅在有定义时覆盖”，否则安装器后续以 `{name, source, url}` 等再次登记时会把已有 side 覆盖成 `undefined`（JSON 保存后字段消失）。
+  - 旧对象补全：`listLibraryFiles` / 资源库检查/导入时对缺少 `side` 的模组对象读取字节做 `inspectImportMetadata`（不做兼容性检查），补全并持久化；即使识别不了也写入 `side: 'unknown'` 作为哨兵，避免每次打开资源库都重复读取大 jar。
+- **避坑**：`inspectImportMetadata` 与带目标的 `inspectImportBytes` 共用解析逻辑，`target=null` 时跳过约束检查并设 `compatible=true, checkSkipped=true`；`checkModSide` 仅依据模组自身侧（`ImportTarget.environment` 默认 `client`），当仅客户端模组用于服务端或仅服务端模组用于客户端时追加不兼容原因（可强制导入）；Fabric 的 `environment` 缺失/无效按双端（`*`），不要误判为未知；资源包不写 side。
+
+## 26. 从资源库导入：主键哈希不一致、对象名是标题而非文件名
+
+- **背景/需求**：希望直接从内容寻址资源库选择已保存/已下载的模组或资源包导入到 Profile / 服务端，而不是只能联网搜索或重新选本地文件。
+- **踩坑点**：
+  1. **本地条目以 SHA1 为主键**：`Requirement.local` 的 `sha1`/`pinnedVersionId` 在安装时按 SHA1 找 CAS 对象。但资源库对象可能是以 SHA256/SHA512 为键入库的（`meta.hash` 不一定是 SHA1）。直接构造本地条目会安装失败（`LOCAL_FILE_MISSING`）。导入时用检查结果里的 `inspection.sha1` 检查 `library.hasObject(sha1, bytes.length)`，不存在则 `addBuffer(bytes, {kind, name, source: meta.source ?? 'library', side/modId/version/format})` 补写一份 SHA1 对象（内容相同，多一份键；不删除旧对象）。
+  2. **资源库对象的 `name` 不一定是文件名**：远程模组在 `buildExpectedFiles` 中登记 `label = mod.title`（如 `Sodium`），而本地导入登记的是文件名。若直接把标题当 `filename`，模组会以无扩展名/非法字符的文件名物化。`pickLibraryFileName(meta, inspection)` 规则：`meta.name` 已以 `.jar/.zip/.mcpack` 结尾则取 basename；资源包 → `sanitize(name).zip`；模组优先 `sanitize(modId)-version.jar`，其次 `modId.jar`、`title.jar`、`hash.jar`；目录分隔符/`..`/非法字符做清洗。
+  3. **类型必须匹配**：资源库对象 `kind` 必须等于请求的 `mod` / `resourcepack`，否则 `LIBRARY_KIND_MISMATCH`；对象缺失 `LIBRARY_OBJECT_NOT_FOUND`；文件不在磁盘 `LIBRARY_OBJECT_MISSING`（提示重建索引或重新导入），都不自动删除对象。
+  4. **服务端与 Profile 共用检查**：`ServerManager` 侧 target 必须带 `environment:'server'`（否则仅客户端模组不会触发侧不匹配）；两个入口最终都走 `source:'local'` 条目和 `addRequirement`/`addServerMod`，保持强制导入语义一致（不兼容默认拒绝，`force` 才允许且记录 `allowIncompatible` 与 `reasons`）。
+- **避坑**：`library.importFile` 自动识别模组（先）或资源包（后），两者都不识别抛 `IMPORT_UNRECOGNIZED` 并列出所需元数据文件；资源库列表只读本地 `index.json`（模组缺 side 才读对象字节），不联网；UI 弹窗每次打开重新拉取 `library.files`。
+
+## 27. 资源库导入的文件名与适用侧显示（UI 小节）
+
+- **经验**：资源库页面与选择器需要同时展示“对象名”（可能是标题）与 `modId @ version`/适用侧徽标；侧徽标颜色约定：仅客户端=blue、仅服务端=purple、双端=green、未知=default，与 `modSideLabel` 中文标签一致。选择器空库提示要引导用户先到资源库页导入本地文件（`library.importFile`）或通过配置/服务端的本地导入完成首次入库，之后即可复用；配置为原版时“从资源库导入模组”仍禁用但资源包可用。
+- **测试注意**：全新 E2E 数据目录中库为空，可在新建配置后打开资源库选择弹窗验证 `library.files` IPC 与空态提示；原生文件对话框无法用 Playwright 自动操作，`library.importFile`/`profile import-library`/`server import-library-mod` 的完整流程由单元测试与 CLI 真实运行覆盖。

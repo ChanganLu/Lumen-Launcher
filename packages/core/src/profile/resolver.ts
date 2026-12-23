@@ -35,6 +35,7 @@ import { hashBuffer, normalizeHash } from '../net/downloader';
 import type { PlatformInfo } from '../platform';
 import {
   loaderDisplayName,
+  modSideFromModrinth,
   type LockedLibrary,
   type LockedModFile,
   type Profile,
@@ -524,6 +525,7 @@ export class ProfileResolver {
       loaders: local.format ? [local.format] : [],
       mode: 'pinned',
       local,
+      ...(local.side ? { side: local.side } : {}),
     };
     if (dependencyOf) lock.dependencyOf = dependencyOf;
     return { lock };
@@ -656,6 +658,7 @@ export class ProfileResolver {
       mode: req.mode,
       channel: req.mode === 'auto' ? channel : undefined,
     };
+    if (kind === 'mod') lock.side = modSideFromModrinth(project);
     if (dependencyOf) lock.dependencyOf = dependencyOf;
     return { lock, modrinthVersion: version };
   }

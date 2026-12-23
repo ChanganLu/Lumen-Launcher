@@ -1,5 +1,58 @@
 # CHANGELOG
 
+## [0.5.0] - 2026-12-24
+
+### 模组适用侧标注（仅客户端 / 仅服务端 / 双端 / 未知）
+
+- **可识别的来源**：
+  - Fabric `fabric.mod.json` 的 `environment`（`client` → 仅客户端，`server` → 仅服务端，`*` 或缺失 → 双端）；
+  - Quilt `quilt.mod.json` 的 `minecraft.environment` / `environment`（缺省 → 未知）；
+  - 旧版 `mcmod.info` 的 `clientSideOnly` / `serverSideOnly` 标记；
+  - Modrinth 项目的 `client_side` / `server_side`（`required` / `optional` 视为支持，`unsupported` 视为不支持：仅客户端/仅服务端/双端/未知），在解析模组时写入锁文件 `LockedModFile.side`，并可在项目搜索结果的徽标中直接看到；
+  - Forge / NeoForge 的 `mods.toml` 没有标准的模组级侧字段（依赖项的 `side` 不等于模组自身侧），因此默认标注为 **未知**；无法判断格式（Quilt/旧 Forge 等）也标注未知。
+- **资源库标注**：`LibraryObjectMeta` 新增可选字段 `side`（`client` / `server` / `both` / `unknown`，模组必有）、`modId`、`version`、`format`。
+  - 本地导入（`importLocalFile` / `importFileToLibrary`）与从资源库导入时写入/补全这些字段；
+  - 远程 Modrinth 模组在安装器登记资源库对象时由锁文件带入 `side`，并带上 `version` 与（本地）元数据；
+  - 对旧版本已入库、缺少 `side` 的模组对象：`listLibraryFiles` / 检查/导入时读取对象内容调用新的 `inspectImportMetadata` 补全并写回索引（`unknown` 也会缓存，避免重复读取）；`registerObject` 改为只在字段有定义时覆盖，防止后续登记把已有 `side/modId/version/format` 抹掉。
+  - 桌面端资源库表格模组行显示适用侧徽标与 `modId 版本`；`library list` 同样显示；服务端/配置的模组列表项也显示适用侧徽标（有值时）。
+- **导入检查使用适用侧**：`ImportTarget.environment`（默认 `client`）区分客户端 Profile 与服务端；仅客户端模组用于服务端、仅服务端模组用于客户端时，会在检查结果中给出“模组适用侧不匹配”的不兼容原因，默认拒绝，仍可通过勾选确认 / `--force` **强制导入**（由游戏/加载器决定是否报错）。本地文件导入、从资源库导入（Profile 与服务端）均生效；`inspectImportMetadata` 只读元数据不做兼容性检查。
+
+### 从资源库导入模组 / 资源包（无需联网搜索或手动选本地路径）
+
+- **核心 API**（`LauncherContext` / `ServerManager`）：
+  - `listLibraryFiles(kind)`：列出资源库中 `mod` / `resourcepack` 对象（含 `side`、`modId`、`version`、`format`、来源、大小、哈希），旧模组对象自动补全侧信息；
+  - `importFileToLibrary(filePath)`：把本地文件保存到资源库（自动识别模组/资源包与适用侧/元数据），不关联任何 Profile/服务端；
+  - `inspectLibraryImport(profileId, kind, hash)` / `importLibraryObject(profileId, kind, hash, {force})`：按哈希从资源库检查并导入到 Profile；
+  - `ServerManager.inspectServerLibraryMod(id, hash)` / `importServerLibraryMod(id, hash, {force})`：按哈希从资源库检查并导入到 Fabric/Forge/NeoForge 服务端的 `mods/`；
+  - 从资源库导入与本地文件导入共用同一套检查、强制导入与 `source:'local'` 条目（`Requirement.local` 记录 `side` 等元数据；锁文件 `LockedModFile.side` 与 `local.side` 同步）；不兼容（版本/加载器/适用侧/资源包格式）默认拒绝，`force` 强制导入并在启动日志/界面给出警告。
+  - 资源库对象若仅以非 SHA1 哈希算法入库（如 sha256/sha512），导入为本地条目时会自动补写一份 SHA1 对象，保证锁文件以 SHA1 为主键的本地条目可安装；资源库对象名若为展示标题（远程模组），会依据 `modId`/版本生成安全文件名（如 `sodium-0.9.4+mc26.4.jar`），资源包生成/保留 `.zip` 文件名。
+- **桌面端**：
+  - 新增 `LibraryPickerDialog` 资源库选择弹窗（搜索、侧徽标、检查并导入）；配置页“模组/资源包”区块新增“从资源库导入模组/资源包”按钮，走检查结果弹窗（`LocalImportDialog`，不兼容需勾选强制导入）；加载器为原版时模组仍禁用，资源包可用；
+  - 服务端模组面板新增“从资源库导入模组…”按钮（仅 Fabric/Forge/NeoForge 服务端显示），同样先检查并展示适用侧/版本/加载器不兼容原因；
+  - 资源库页新增“导入本地文件到资源库…”按钮（`dialog.pickFile` → `library.importFile`）与模组侧徽标；提示资源库文件可在配置/服务端中直接复用；
+  - 新增 IPC：`library.files`、`library.importFile`、`profiles.inspectLibraryImport`、`profiles.importLibraryObject`、`servers.inspectLibraryMod`、`servers.importLibraryMod`。
+- **CLI**：`library import <本地文件>`、`library list [mod|resourcepack] [--limit N]`、`profile import-library <id> <资源库哈希> [--kind mod|resourcepack] [--force]`、`server import-library-mod <id> <资源库哈希> [--force]`（支持唯一哈希前缀；输出识别格式、modId/版本、适用侧与不兼容原因）。
+- 版本号升至 **0.5.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent）。
+
+### 验证记录
+
+- `pnpm typecheck` 通过；`pnpm test`：**13 个测试文件 / 137 个测试全部通过**（新增 `packages/core/test/library-mods.test.ts` 9 个用例：Modrinth/Fabric 适用侧映射与标签、Fabric 模组检查记录 side、元数据读取跳过兼容检查、适用侧不匹配作为不兼容原因、旧 `mcmod.info` clientSideOnly/serverSideOnly 与 Forge 默认未知、资源库文件名选择、资源库元数据保存与登记不覆盖已有字段、服务端从资源库导入兼容/强制/重复/哈希不存在/类型不符）；原 128 个测试全部保持通过。
+- `pnpm build`（CLI + 桌面端）通过；桌面端 `pnpm e2e`（全新临时数据目录）通过，并新增“从资源库导入模组”空库选择弹窗与资源库页导入按钮检查步骤（截图 `smoke-06-library-picker-empty.png` 等）。
+- **真实 CLI 验证（`--data-dir .dev-data`，不触碰真实用户数据目录）**：
+  - `library list mod`：旧对象 `Sodium`（远程下载、之前无侧信息）自动读取 `fabric.mod.json` 标注为 **[仅客户端]** 并补全 `sodium 0.9.4+mc26.4`；`fabric-api` 标注为 **[客户端 + 服务端]**；早期本地导入的 `demo-*.jar` 也自动补全 side/modId/version。
+  - `library import`：分别导入带 `environment: client` / `server` / `*` 的三个 Fabric 测试模组与 `pack_format=104` 的测试资源包，输出/列表正确标注 **仅客户端 / 仅服务端 / 客户端 + 服务端**，资源包自动识别为资源包并记录哈希。
+  - `profile import-library`（`fabric-26-4-1`，MC 26.4.1 + Fabric）：双端模组兼容导入并写入锁文件（`local.side = both`、`LockedModFile.side = both`）；仅服务端模组默认拒绝并提示“模组适用侧不匹配：该模组仅适用于服务端，客户端无需安装”，`--force` 后成功（锁文件记录 `side: server`）；资源包（`--kind resourcepack`，哈希前缀）兼容导入成功；验证后已从该 Profile 移除测试条目（现仅保留 sodium）。
+  - 服务端：真实创建 Fabric 26.4.1 服务端 `lib-test-server` → `server import-library-mod` 导入仅服务端模组成功并复制 `server-only.jar` 到 `mods/`；尝试导入仅客户端模组被拒绝并给出适用侧原因；随后 `server delete --yes` 删除实例（资源库共享对象保留）。
+- 本轮未改动用户真实数据目录；`.dev-data` 中新增的测试模组/资源包对象与 Profile 清理均为 gitignored 开发数据。
+
+### 已知限制（0.5.0）
+
+- Forge / NeoForge 模组（`mods.toml` / `neoforge.mods.toml`）没有标准模组级适用侧字段，默认仍为“未知”；只有 Modrinth 项目元数据（`client_side` / `server_side`）能为其提供侧信息（但 Modrinth 侧信息在本地文件本身中不可得，本地导入的 Forge/NeoForge jar 仍为未知）。Fabric 模组的侧信息来自 `fabric.mod.json`（本地/资源库均可识别）。
+- 适用侧检查目前只用于**本地文件导入 / 从资源库导入**（Profile 与服务端）；通过 Modrinth/CurseForge 按项目名添加到服务端时仍只按 MC 版本与加载器解析，不会因 Modrinth `client_side=required` 自动阻止（服务端 UI/CLI 可在添加后看到侧徽标/后续细化）。
+- 资源库侧信息懒补全需要读取旧的模组对象文件（首次 `library list`/打开选择器或检查时逐个读取）；损坏或无法读取的对象保持未知，不自动删除。
+- 从资源库导入到 Profile/服务端创建的是 `source:'local'` 条目（按 sha1 固定），不会与服务端/其它来源的自动更新联动；更新文件需重新导入本地文件或再次从资源库导入（同一 modId 需先移除旧条目）。资源库选择器目前按最新入库时间列出全部对象，仅支持搜索，没有按侧/格式筛选或分页（对象多时列表较长）。
+- 桌面端 E2E 未自动化原生文件对话框与实际点击“强制导入”流程（原生 `dialog.pickFile` 无法自动控制；核心逻辑由单测、CLI 真实验证与弹窗空态/按钮检查覆盖）；其余限制同 0.4.0（Forge/NeoForge 真实 GUI 启动待确认、服务端进程控制未实现等）。
+
 ## [0.4.0] - 2026-12-23
 
 ### 客户端加载器：Forge / NeoForge

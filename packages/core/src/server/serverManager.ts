@@ -1,9 +1,9 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errorMessage, LauncherError } from '../errors';
-import { inspectImportBytes, type ImportInspection } from '../importer/inspect';
+import { inspectImportBytes, pickLibraryFileName, type ImportInspection } from '../importer/inspect';
 import type { JobProgress } from '../library/installer';
-import { atomicWriteJson, primaryHash, type EnsureObjectSpec, type ResourceLibrary } from '../library/resourceLibrary';
+import { atomicWriteJson, primaryHash, type EnsureObjectSpec, type LibraryObjectMeta, type ResourceLibrary } from '../library/resourceLibrary';
 import type { FabricService } from '../loaders/fabric';
 import type { ForgeService } from '../loaders/forge';
 import type { LoaderInstallerService } from '../loaders/installer';
@@ -604,6 +604,14 @@ export class ServerManager {
     }
   }
 
+  private inspectModBuffer(instance: ServerInstance, bytes: Buffer, filename: string): ImportInspection {
+    return inspectImportBytes(bytes, filename, 'mod', {
+      minecraft: instance.minecraft,
+      loader: { type: instance.type as LoaderType, version: instance.loaderVersion ?? instance.build },
+      environment: 'server',
+    });
+  }
+
   private async inspectModFile(instance: ServerInstance, filePath: string): Promise<{ bytes: Buffer; filename: string; inspection: ImportInspection }> {
     let bytes: Buffer;
     try {
@@ -616,14 +624,34 @@ export class ServerManager {
       });
     }
     const filename = path.basename(filePath);
-    const inspection = inspectImportBytes(bytes, filename, 'mod', {
-      minecraft: instance.minecraft,
-      loader: { type: instance.type as LoaderType, version: instance.loaderVersion ?? instance.build },
-    });
-    return { bytes, filename, inspection };
+    return { bytes, filename, inspection: this.inspectModBuffer(instance, bytes, filename) };
   }
 
-  /** 只做本地模组的版本/加载器兼容性检查，不写入任何内容 */
+  private buildServerLocalRequirement(inspection: ImportInspection, filename: string): Partial<Requirement> {
+    const baseName = filename.replace(/\.[^.]+$/, '') || filename;
+    return {
+      source: 'local',
+      project: `local:${inspection.modId ?? baseName}`,
+      title: inspection.name ?? filename,
+      mode: 'pinned',
+      pinnedVersionId: inspection.sha1,
+      pinnedVersionNumber: inspection.version ?? 'local',
+      local: {
+        filename,
+        sha1: inspection.sha1,
+        sha512: inspection.sha512,
+        size: inspection.size,
+        format: inspection.format,
+        modId: inspection.modId,
+        version: inspection.version,
+        side: inspection.side ?? 'unknown',
+        allowIncompatible: !inspection.compatible,
+        reasons: inspection.reasons,
+      },
+    };
+  }
+
+  /** 只做本地模组的版本/加载器/适用侧检查，不写入任何内容 */
   async inspectServerMod(id: string, filePath: string): Promise<ImportInspection> {
     const instance = await this.readInstance(id);
     this.assertModSupport(instance.type);
@@ -647,29 +675,110 @@ export class ServerManager {
         details: { reasons: inspection.reasons, inspection },
       });
     }
-    await this.library.addBuffer(bytes, { kind: 'mod', name: filename, source: 'local' });
-    await this.library.saveIndex();
-    const baseName = filename.replace(/\.[^.]+$/, '') || filename;
-    const requirement: Partial<Requirement> = {
+    await this.library.addBuffer(bytes, {
+      kind: 'mod',
+      name: filename,
       source: 'local',
-      project: `local:${inspection.modId ?? baseName}`,
-      title: inspection.name ?? filename,
-      mode: 'pinned',
-      pinnedVersionId: inspection.sha1,
-      pinnedVersionNumber: inspection.version ?? 'local',
-      local: {
-        filename,
-        sha1: inspection.sha1,
-        sha512: inspection.sha512,
-        size: inspection.size,
-        format: inspection.format,
+      side: inspection.side ?? 'unknown',
+      modId: inspection.modId,
+      version: inspection.version,
+      format: inspection.format,
+    });
+    await this.library.saveIndex();
+    const server = await this.addServerMod(id, this.buildServerLocalRequirement(inspection, filename), options);
+    return { server, inspection };
+  }
+
+  private async readLibraryMod(hash: string): Promise<{ meta: LibraryObjectMeta; bytes: Buffer; provisional: string }> {
+    const index = await this.library.loadIndex();
+    const clean = hash.trim().toLowerCase();
+    const meta = index.objects[clean] ?? Object.values(index.objects).find((o) => o.hash.toLowerCase() === clean);
+    if (!meta) {
+      throw new LauncherError(`资源库中找不到对象：${hash}`, {
+        code: 'LIBRARY_OBJECT_NOT_FOUND',
+        suggestion: '请刷新资源库列表后重试；对象可能已被手动删除。',
+      });
+    }
+    if (meta.kind !== 'mod') {
+      throw new LauncherError(`资源库对象「${meta.name ?? meta.hash.slice(0, 12)}」不是模组（类型：${meta.kind}）`, {
+        code: 'LIBRARY_KIND_MISMATCH',
+        suggestion: '请选择类型为“模组”的资源库对象。',
+      });
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await this.library.readObjectBuffer(meta.hash);
+    } catch (error) {
+      throw new LauncherError(`资源库对象文件缺失：${meta.name ?? meta.hash}（${errorMessage(error)}）`, {
+        code: 'LIBRARY_OBJECT_MISSING',
+        suggestion: '请运行“重建索引”检查资源库，或重新导入该文件。',
+        cause: error,
+      });
+    }
+    const provisional = meta.name && /\.(jar|zip)$/i.test(meta.name) ? meta.name : `${meta.hash.slice(0, 12)}.jar`;
+    return { meta, bytes, provisional };
+  }
+
+  private async annotateLibraryModMeta(meta: LibraryObjectMeta, inspection: ImportInspection): Promise<boolean> {
+    const patch: Partial<LibraryObjectMeta> = {};
+    if (meta.side === undefined) patch.side = inspection.recognized ? inspection.side ?? 'unknown' : 'unknown';
+    if (inspection.modId && meta.modId === undefined) patch.modId = inspection.modId;
+    if (inspection.version && meta.version === undefined) patch.version = inspection.version;
+    if (inspection.format && inspection.format !== 'unknown' && meta.format === undefined) patch.format = inspection.format;
+    if (Object.keys(patch).length === 0) return false;
+    await this.library.registerObject({ ...meta, ...patch });
+    return true;
+  }
+
+  /** 只检查资源库中的模组对象与当前服务端的兼容性（版本/加载器/适用侧），不修改服务端 */
+  async inspectServerLibraryMod(id: string, hash: string): Promise<ImportInspection> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    const { meta, bytes, provisional } = await this.readLibraryMod(hash);
+    let inspection = this.inspectModBuffer(instance, bytes, provisional);
+    const filename = pickLibraryFileName(meta, inspection);
+    inspection = { ...inspection, filename };
+    const changed = await this.annotateLibraryModMeta(meta, inspection);
+    if (changed) await this.library.saveIndex();
+    return inspection;
+  }
+
+  /** 从资源库导入模组到服务端（不兼容默认拒绝，需 force=true 强制导入） */
+  async importServerLibraryMod(
+    id: string,
+    hash: string,
+    options?: { force?: boolean } & ServerHooks,
+  ): Promise<{ server: ServerDetails; inspection: ImportInspection }> {
+    const instance = await this.readInstance(id);
+    this.assertModSupport(instance.type);
+    const { meta, bytes, provisional } = await this.readLibraryMod(hash);
+    let inspection = this.inspectModBuffer(instance, bytes, provisional);
+    const filename = pickLibraryFileName(meta, inspection);
+    inspection = { ...inspection, filename };
+    await this.annotateLibraryModMeta(meta, inspection);
+    if (!inspection.compatible && !options?.force) {
+      await this.library.saveIndex();
+      throw new LauncherError(`无法导入「${filename}」：${inspection.reasons.join('；') || '文件与当前服务端不兼容'}`, {
+        code: 'IMPORT_INCOMPATIBLE',
+        suggestion:
+          '可确认后选择“强制导入”（服务端启动时若确实不匹配将由游戏/加载器报错）；或更换匹配当前 Minecraft 版本与加载器的文件，或调整服务端版本后重试。',
+        details: { reasons: inspection.reasons, inspection },
+      });
+    }
+    // 本地条目以 SHA1 为主键：若对象仅以其它哈希算法入库，补写一份 SHA1 对象
+    if (!(await this.library.hasObject(inspection.sha1, bytes.length))) {
+      await this.library.addBuffer(bytes, {
+        kind: 'mod',
+        name: filename,
+        source: meta.source ?? 'library',
+        side: inspection.side ?? 'unknown',
         modId: inspection.modId,
         version: inspection.version,
-        allowIncompatible: !inspection.compatible,
-        reasons: inspection.reasons,
-      },
-    };
-    const server = await this.addServerMod(id, requirement, options);
+        format: inspection.format,
+      });
+    }
+    await this.library.saveIndex();
+    const server = await this.addServerMod(id, this.buildServerLocalRequirement(inspection, filename), options);
     return { server, inspection };
   }
 

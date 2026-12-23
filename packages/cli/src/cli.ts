@@ -9,8 +9,10 @@ import {
   detectPlatform,
   errorMessage,
   loaderDisplayName,
+  modSideLabel,
   toUserFacingError,
   type AccentColor,
+  type ImportKind,
   type JobProgress,
   type LauncherConfig,
   type LoaderType,
@@ -21,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -51,12 +53,18 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   profile add-mod <id> <项目名> [--kind mod|resourcepack] [--source modrinth|curseforge]
                      [--channel release|beta|alpha] [--version-id <版本ID> --version-number <显示名>]
   profile import <id> <本地文件> [--kind mod|resourcepack] [--force]
-      导入本地模组/资源包；会检查 MC 版本/加载器/资源包格式，不匹配时默认拒绝，--force 强制导入
+      导入本地模组/资源包；会检查 MC 版本/加载器/适用侧/资源包格式，不匹配时默认拒绝，--force 强制导入
+  profile import-library <id> <资源库哈希> [--kind mod|resourcepack] [--force]
+      从内容寻址资源库选择已保存的模组/资源包导入当前配置（检查规则同上；支持哈希前缀）
   profile remove-mod <id> <序号|项目名> [--kind mod|resourcepack]
   profile resolve <id>
   profile install <id> [--force-resolve]
   profile launch <id> [--dry-run] [--no-auto-java]
   library stats [--json]
+  library list [mod|resourcepack] [--limit N]
+      列出资源库中的模组/资源包对象（模组标注适用侧：仅客户端 / 仅服务端 / 双端 / 未知）
+  library import <本地文件>
+      把本地模组/资源包保存到资源库（不立即关联 Profile；自动识别模组或资源包并记录适用侧/元数据）
   library rebuild-index
   java list
   java provision <component> [major]   下载 Mojang Java 运行时（如 java-runtime-delta 21）
@@ -74,6 +82,8 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   server mods <id>
   server add-mod <id> <项目名> [--source modrinth|curseforge] [--channel release|beta|alpha]
   server import-mod <id> <本地文件> [--force]
+  server import-library-mod <id> <资源库哈希> [--force]
+      从资源库导入模组到 Fabric/Forge/NeoForge 服务端（检查版本/加载器/适用侧；不匹配需 --force）
   server remove-mod <id> <序号|项目名>
       服务端模组（仅 Fabric / Forge / NeoForge 服务端支持；本地导入会检查版本，不匹配需 --force）
   server delete <id> --yes
@@ -507,6 +517,43 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === 'import-library') {
+    const args = parseArgs(rest, { booleans: ['force'] });
+    const id = args.positional[0];
+    const ref = args.positional[1];
+    if (!id || !ref) throw new CliError('用法：profile import-library <id> <资源库哈希> [--kind mod|resourcepack] [--force]');
+    const kind = (str(args, 'kind') ?? 'mod') as ImportKind;
+    if (kind !== 'mod' && kind !== 'resourcepack') throw new CliError('--kind 只能是 mod 或 resourcepack');
+    try {
+      const hash = await resolveLibraryHash(ctx, ref, kind);
+      const preview = await ctx.inspectLibraryImport(id, kind, hash);
+      const i = preview.inspection;
+      console.log(`资源库对象：${hash.slice(0, 12)}… → ${i.filename}（${(i.size / 1024).toFixed(1)} KB）`);
+      console.log(`类型：${kind === 'mod' ? '模组' : '资源包'} · 识别格式：${i.format}${i.modId ? ` · modId=${i.modId}` : ''}${i.version ? ` · 版本=${i.version}` : ''}${kind === 'mod' ? ` · 适用侧=${modSideLabel(i.side)}` : ''}`);
+      if (i.mcConstraint) console.log(`声明的 Minecraft 版本约束：${i.mcConstraint}`);
+      if (i.loaderConstraint) console.log(`声明的加载器版本约束：${i.loaderConstraint}`);
+      for (const note of i.notes) console.log(`提示：${note}`);
+      if (i.compatible) {
+        console.log('版本检查：兼容当前配置');
+      } else {
+        console.log('版本检查：不兼容当前配置');
+        for (const reason of i.reasons) console.log(`  - ${reason}`);
+        if (!bool(args, 'force')) {
+          console.log('未指定 --force，未导入。确认要强制导入请重新运行并加 --force（启动时若确实不匹配将由游戏/加载器报错）。');
+          return;
+        }
+        console.log('已指定 --force：将强制导入（不兼容文件在启动时若确实不匹配会由游戏/加载器报错）。');
+      }
+      const result = await ctx.importLibraryObject(id, kind, hash, { force: bool(args, 'force'), onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(i.compatible ? '已从资源库导入。' : '已从资源库强制导入（不兼容文件）。');
+      printLockSummary(result.profile);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
   if (sub === 'remove-mod') {
     const args = parseArgs(rest);
     const id = args.positional[0];
@@ -600,8 +647,22 @@ async function cmdProfile(ctx: LauncherContext, argv: string[]): Promise<void> {
   throw new CliError(`未知的 profile 子命令：${sub}\n使用 lumen --help 查看用法。`);
 }
 
+async function resolveLibraryHash(ctx: LauncherContext, ref: string, kind: ImportKind): Promise<string> {
+  const files = await ctx.listLibraryFiles(kind);
+  const lower = ref.trim().toLowerCase();
+  const exact = files.find((f) => f.hash.toLowerCase() === lower);
+  if (exact) return exact.hash;
+  const matches = files.filter((f) => f.hash.toLowerCase().startsWith(lower));
+  if (matches.length === 1) return matches[0]!.hash;
+  if (matches.length === 0) {
+    throw new CliError(`资源库中没有匹配的${kind === 'mod' ? '模组' : '资源包'}对象：${ref}（可用 lumen library list ${kind} 查看哈希）`);
+  }
+  throw new CliError(`资源库哈希前缀「${ref}」匹配到 ${matches.length} 个对象，请输入更长的前缀或完整哈希`);
+}
+
 async function cmdLibrary(ctx: LauncherContext, argv: string[]): Promise<void> {
   const sub = argv[0];
+  const rest = argv.slice(1);
   if (sub === 'stats' || sub === undefined) {
     const stats = await ctx.libraryStats();
     console.log(`资源库：${stats.totalObjects} 个对象，共 ${(stats.totalBytes / 1048576).toFixed(1)} MB，其中 ${stats.usedObjects} 个被 Profile 引用`);
@@ -622,6 +683,37 @@ async function cmdLibrary(ctx: LauncherContext, argv: string[]): Promise<void> {
       console.log('被多个 Profile 使用的资源（示例）：');
       for (const e of shared) console.log(`  ${e.kind.padEnd(12)} ${e.hash.slice(0, 12)}… 被 ${e.usageCount} 个 Profile 使用：${e.profiles.map((p) => p.name).join('、')}`);
     }
+    return;
+  }
+  if (sub === 'list') {
+    const args = parseArgs(rest);
+    const kind = (args.positional[0] ?? 'mod') as ImportKind;
+    if (kind !== 'mod' && kind !== 'resourcepack') throw new CliError('用法：library list [mod|resourcepack] [--limit N]');
+    const limit = intOpt(args, 'limit') ?? 30;
+    const files = await ctx.listLibraryFiles(kind);
+    const label = kind === 'mod' ? '模组' : '资源包';
+    console.log(`资源库中的${label}对象（共 ${files.length} 个，显示前 ${Math.min(limit, files.length)} 个）：`);
+    for (const f of files.slice(0, limit)) {
+      const side = kind === 'mod' ? `[${modSideLabel(f.side)}] ` : '';
+      const meta = f.modId || f.version ? ` (${[f.modId, f.version].filter(Boolean).join(' ')})` : '';
+      console.log(`  ${f.hash}  ${(f.size / 1024).toFixed(0)} KB  ${side}${f.name ?? '（未命名）'}${meta} · ${f.source ?? '未知来源'}`);
+    }
+    if (files.length > 0) console.log('提示：可用 lumen profile import-library <id> <哈希> 或 lumen server import-library-mod <id> <哈希> 从资源库导入。');
+    return;
+  }
+  if (sub === 'import') {
+    const args = parseArgs(rest);
+    const file = args.positional[0];
+    if (!file) throw new CliError('用法：library import <本地文件>');
+    const filePath = nodePath.resolve(file);
+    const result = await ctx.importFileToLibrary(filePath);
+    const i = result.inspection;
+    const kindLabel = result.kind === 'mod' ? '模组' : '资源包';
+    console.log(`已导入资源库：${result.filename}（${kindLabel}，${(i.size / 1024).toFixed(1)} KB，sha1=${i.sha1.slice(0, 12)}…）`);
+    console.log(`  资源库哈希：${result.hash}`);
+    console.log(`  识别格式：${i.format}${i.modId ? ` · modId=${i.modId}` : ''}${i.version ? ` · 版本=${i.version}` : ''}${result.kind === 'mod' ? ` · 适用侧=${modSideLabel(i.side)}` : ''}`);
+    if (i.mcConstraint) console.log(`  声明的 MC 版本约束：${i.mcConstraint}`);
+    console.log('  文件已保存到内容寻址资源库（未关联任何 Profile/服务端）。可用 profile import-library 或 server import-library-mod 导入。');
     return;
   }
   if (sub === 'rebuild-index') {
@@ -950,6 +1042,40 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
       const result = await ctx.importServerMod(id, filePath, { force: bool(args, 'force'), onProgress: (p) => printer.update(p) });
       printer.finish();
       console.log(i.compatible ? '导入成功。' : '已强制导入（不兼容文件）。');
+      for (const locked of result.server.lockedMods) console.log(`  - ${locked.filename}（${locked.title} ${locked.versionNumber}）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'import-library-mod') {
+    const args = parseArgs(rest, { booleans: ['force'] });
+    const id = args.positional[0];
+    const ref = args.positional[1];
+    if (!id || !ref) throw new CliError('用法：server import-library-mod <id> <资源库哈希> [--force]');
+    try {
+      const hash = await resolveLibraryHash(ctx, ref, 'mod');
+      const i = await ctx.inspectServerLibraryMod(id, hash);
+      console.log(`资源库对象：${hash.slice(0, 12)}… → ${i.filename}（${(i.size / 1024).toFixed(1)} KB）`);
+      console.log(`类型：模组 · 识别格式：${i.format}${i.modId ? ` · modId=${i.modId}` : ''}${i.version ? ` · 版本=${i.version}` : ''} · 适用侧=${modSideLabel(i.side)}`);
+      if (i.mcConstraint) console.log(`声明的 Minecraft 版本约束：${i.mcConstraint}`);
+      if (i.loaderConstraint) console.log(`声明的加载器版本约束：${i.loaderConstraint}`);
+      for (const note of i.notes) console.log(`提示：${note}`);
+      if (i.compatible) {
+        console.log('版本检查：兼容当前服务端');
+      } else {
+        console.log('版本检查：不兼容当前服务端');
+        for (const reason of i.reasons) console.log(`  - ${reason}`);
+        if (!bool(args, 'force')) {
+          console.log('未指定 --force，未导入。确认要强制导入请重新运行并加 --force（服务端启动时若确实不匹配将由游戏/加载器报错）。');
+          return;
+        }
+        console.log('已指定 --force：将强制导入（不兼容文件在服务端启动时若确实不匹配会由游戏/加载器报错）。');
+      }
+      const result = await ctx.importServerLibraryMod(id, hash, { force: bool(args, 'force'), onProgress: (p) => printer.update(p) });
+      printer.finish();
+      console.log(i.compatible ? '已从资源库导入。' : '已从资源库强制导入（不兼容文件）。');
       for (const locked of result.server.lockedMods) console.log(`  - ${locked.filename}（${locked.title} ${locked.versionNumber}）`);
     } catch (error) {
       printer.finish();

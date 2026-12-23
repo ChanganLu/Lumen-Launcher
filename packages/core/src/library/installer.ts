@@ -45,6 +45,11 @@ export interface ExpectedFile {
   hashSpec: HashSpec;
   url: string;
   source?: string;
+  /** 模组元数据（写入资源库索引用于展示与筛选） */
+  side?: LockedModFile['side'];
+  modId?: string;
+  version?: string;
+  format?: string;
 }
 
 export interface InstanceLayout {
@@ -120,6 +125,10 @@ interface EnsureSpec {
   name: string;
   url: string;
   source?: string;
+  side?: LockedModFile['side'];
+  modId?: string;
+  version?: string;
+  format?: string;
 }
 
 interface VerifyEntry {
@@ -282,6 +291,10 @@ export function buildExpectedFiles(profile: Profile, assetIndex: AssetIndex): Ex
       hashSpec: spec,
       url: mod.url,
       source: mod.source,
+      side: mod.side ?? mod.local?.side,
+      modId: mod.local?.modId,
+      version: mod.versionNumber,
+      format: mod.local?.format,
     });
   }
   for (const pack of lock.resourcepacks) {
@@ -297,6 +310,8 @@ export function buildExpectedFiles(profile: Profile, assetIndex: AssetIndex): Ex
       hashSpec: spec,
       url: pack.url,
       source: pack.source,
+      version: pack.versionNumber,
+      format: pack.local?.format,
     });
   }
   return [...map.values()];
@@ -525,6 +540,10 @@ export class Installer {
         source: spec.source,
         url: spec.url,
         verified: true,
+        side: spec.side,
+        modId: spec.modId,
+        version: spec.version,
+        format: spec.format,
       });
     }
     return { downloaded, skipped };
@@ -547,6 +566,10 @@ export class Installer {
       name: file.label,
       url: file.url,
       source: file.source,
+      side: file.side,
+      modId: file.modId,
+      version: file.version,
+      format: file.format,
     };
   }
 

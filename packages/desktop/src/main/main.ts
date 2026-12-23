@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -433,6 +433,19 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
       const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
       return context.installServerMods(id, { jobId, onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }) });
     }
+    case 'servers.inspectLibraryMod': {
+      const id = asString(params.id, 'id');
+      return context.inspectServerLibraryMod(id, asString(params.hash, 'hash'));
+    }
+    case 'servers.importLibraryMod': {
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importServerLibraryMod(id, asString(params.hash, 'hash'), {
+        force: params.force === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
     case 'loaders.versions': {
       const type = params.type;
       if (type !== 'fabric' && type !== 'forge' && type !== 'neoforge') throw new Error('参数 type 必须是 fabric、forge 或 neoforge');
@@ -452,8 +465,28 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
       });
     }
+    case 'profiles.inspectLibraryImport': {
+      const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
+      return context.inspectLibraryImport(asString(params.id, 'id'), kind, asString(params.hash, 'hash'));
+    }
+    case 'profiles.importLibraryObject': {
+      const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
+      const id = asString(params.id, 'id');
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.importLibraryObject(id, kind, asString(params.hash, 'hash'), {
+        force: params.force === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
     case 'library.stats':
       return context.libraryStats();
+    case 'library.files': {
+      const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
+      return context.listLibraryFiles(kind);
+    }
+    case 'library.importFile':
+      return context.importFileToLibrary(asString(params.filePath, 'filePath'));
     case 'library.rebuild': {
       const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
       sendEvent({ type: 'progress', jobId, progress: { jobId, phase: 'library', label: '重建索引并重新计算引用计数…' } });

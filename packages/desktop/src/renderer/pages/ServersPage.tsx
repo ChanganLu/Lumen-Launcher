@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { ImportInspection, JobProgress, Requirement, ServerBuildSummary, ServerDetails, ServerType } from '../../shared/api';
-import { call, formatBytes, formatTime, loaderTypeLabel, newJobId, shortHash } from '../lib';
+import { call, formatBytes, formatTime, loaderTypeLabel, modSideLabel, modSideTone, newJobId, shortHash } from '../lib';
 import { Badge, ConfirmDialog, Modal, ProgressBar, Spinner, useToast } from '../ui';
 import { LocalImportDialog } from '../LocalImportDialog';
+import { LibraryPickerDialog } from '../LibraryPickerDialog';
 
 const SERVER_TYPE_INFO: { id: ServerType; label: string; buildLabel: string; supportsMods: boolean }[] = [
   { id: 'paper', label: 'Paper', buildLabel: '构建号', supportsMods: false },
@@ -262,6 +263,8 @@ function ServerModsPanel({
   const [jobId, setJobId] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [importPreview, setImportPreview] = useState<{ filePath: string; filename: string; inspection: ImportInspection } | null>(null);
+  const [showLibraryPicker, setShowLibraryPicker] = useState(false);
+  const [libraryPreview, setLibraryPreview] = useState<{ hash: string; filename: string; inspection: ImportInspection } | null>(null);
   const progress = jobId ? progressMap[jobId] : undefined;
 
   const addMod = async () => {
@@ -339,6 +342,34 @@ function ServerModsPanel({
     }
   };
 
+  const chooseLibraryMod = async (hash: string) => {
+    try {
+      const inspection = await call<ImportInspection>('servers.inspectLibraryMod', { id: server.id, hash });
+      setShowLibraryPicker(false);
+      setLibraryPreview({ hash, filename: inspection.filename, inspection });
+    } catch (error) {
+      toast.error(error, '检查资源库模组失败');
+    }
+  };
+
+  const confirmLibraryImport = async (force: boolean) => {
+    if (!libraryPreview) return;
+    const id = `srvmod-${newJobId()}`;
+    setJobId(id);
+    setBusy('library-import');
+    try {
+      await call('servers.importLibraryMod', { id: server.id, hash: libraryPreview.hash, force, jobId: id });
+      toast.success(force ? `已从资源库强制导入不兼容模组「${libraryPreview.filename}」` : `已从资源库导入模组「${libraryPreview.filename}」`);
+      setLibraryPreview(null);
+      await onReload();
+    } catch (error) {
+      toast.error(error, '从资源库导入服务端模组失败');
+    } finally {
+      setBusy(null);
+      setJobId(null);
+    }
+  };
+
   const mainLocked = (req: Requirement) =>
     server.lockedMods.find(
       (m) => !m.dependencyOf && (m.project === req.project || (req.projectId && m.projectId === req.projectId) || (req.title && m.title === req.title)),
@@ -367,6 +398,7 @@ function ServerModsPanel({
         <div className="req-list">
           {server.mods.map((req, index) => {
             const lock = mainLocked(req);
+            const side = req.local?.side ?? lock?.side;
             const deps = lock ? server.lockedMods.filter((m) => m.dependencyOf && m.dependencyOf.toLowerCase() === lock.project.toLowerCase()) : [];
             return (
               <div className="req-item" key={`${req.source}:${req.project}:${index}`} data-testid={`server-mod-${server.id}-${index}`}>
@@ -378,6 +410,7 @@ function ServerModsPanel({
                       {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
                       {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
                       {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
+                      {side ? <Badge tone={modSideTone(side)}>{modSideLabel(side)}</Badge> : null}
                     </div>
                     <div className="req-status">
                       {lock ? (
@@ -455,17 +488,36 @@ function ServerModsPanel({
         <button className="btn btn-primary btn-small" onClick={() => void addMod()} disabled={busy !== null || !slug.trim()} data-testid={`server-mod-add-${server.id}`}>
           {busy === 'add' ? '解析并安装中…' : '添加模组'}
         </button>
+        <button className="btn btn-small btn-primary" onClick={() => setShowLibraryPicker(true)} disabled={busy !== null} data-testid={`server-mod-import-library-${server.id}`}>
+          从资源库导入模组…
+        </button>
         <button className="btn btn-small" onClick={() => void pickLocalMod()} disabled={busy !== null || picking} data-testid={`server-mod-import-${server.id}`}>
           {picking ? '检查中…' : '导入本地模组…'}
         </button>
       </div>
       {progress ? <ProgressBar progress={progress} /> : null}
+      {showLibraryPicker ? (
+        <LibraryPickerDialog
+          kind="mod"
+          title={`从资源库导入模组到服务端「${server.name}」`}
+          onPick={chooseLibraryMod}
+          onClose={() => setShowLibraryPicker(false)}
+        />
+      ) : null}
       {importPreview ? (
         <LocalImportDialog
           targetLabel={`服务端「${server.name}」（${loaderTypeLabel(server.type)} ${server.loaderVersion ?? server.minecraft} · MC ${server.minecraft}）`}
           inspection={importPreview.inspection}
           onCancel={() => setImportPreview(null)}
           onConfirm={confirmLocalImport}
+        />
+      ) : null}
+      {libraryPreview ? (
+        <LocalImportDialog
+          targetLabel={`服务端「${server.name}」（${loaderTypeLabel(server.type)} ${server.loaderVersion ?? server.minecraft} · MC ${server.minecraft}）`}
+          inspection={libraryPreview.inspection}
+          onCancel={() => setLibraryPreview(null)}
+          onConfirm={confirmLibraryImport}
         />
       ) : null}
     </div>

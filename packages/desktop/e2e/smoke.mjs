@@ -166,6 +166,14 @@ try {
     await shot(window, 'mod-override-panel');
     await window.click('[data-testid="override-toggle-mod-0"]');
 
+    // 3.1 从资源库导入模组：打开资源库选择弹窗（空库时给出提示并可复用已有对象）
+    await window.click('[data-testid="import-library-mod-btn"]');
+    await window.waitForSelector('[data-testid="library-picker-search"]');
+    const pickerText = await window.textContent('.modal');
+    if (!pickerText?.includes('资源库中还没有模组对象')) throw new Error(`资源库选择弹窗未显示空库提示：${pickerText}`);
+    await shot(window, 'library-picker-empty');
+    await window.click('.modal-footer .btn');
+
     // 4. 设置：默认下载源、外观主题、账号卡片（未配置 Client ID 的可读错误）
     await window.click('[data-testid="nav-settings"]');
     await window.waitForSelector('[data-testid="mirror-card"]');
@@ -246,6 +254,7 @@ try {
     // 7. 资源库页：空库 + 重建索引
     await window.click('[data-testid="nav-library"]');
     await window.waitForSelector('[data-testid="rebuild-index-btn"]');
+    if (!(await window.$('[data-testid="library-import-btn"]'))) throw new Error('资源库页缺少“导入本地文件到资源库”按钮');
     await window.click('[data-testid="rebuild-index-btn"]');
     await window.waitForTimeout(1200);
     await shot(window, 'library-empty');

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errorMessage, LauncherError } from '../errors';
+import type { ModSide } from '../profile/schema';
 import {
   collectHashes,
   hashFile,
@@ -40,6 +41,19 @@ export interface LibraryObjectMeta {
   addedAt: string;
   /** 最近一次校验是否通过；重建索引时更新，不通过不会被自动删除 */
   verified?: boolean;
+  /** 模组适用侧（仅 client / server / both / unknown）；kind === 'mod' 时有意义 */
+  side?: ModSide;
+  /** 模组/资源包的元数据缓存（从文件元数据或来源项目读取） */
+  modId?: string;
+  version?: string;
+  format?: string;
+}
+
+export interface LibraryObjectExtra {
+  side?: ModSide;
+  modId?: string;
+  version?: string;
+  format?: string;
 }
 
 export interface LibraryIndex {
@@ -82,7 +96,7 @@ export function primaryHash(spec: HashSpec): { hash: string; algo: HashAlgo } | 
   return null;
 }
 
-export interface EnsureObjectSpec extends HashSpec {
+export interface EnsureObjectSpec extends HashSpec, LibraryObjectExtra {
   kind: ObjectKind;
   name?: string;
   source?: string;
@@ -192,13 +206,22 @@ export class ResourceLibrary {
   async registerObject(meta: Omit<LibraryObjectMeta, 'addedAt' | 'verified'> & { addedAt?: string; verified?: boolean }): Promise<void> {
     const index = await this.loadIndex();
     const existing = index.objects[meta.hash];
-    index.objects[meta.hash] = {
+    const merged: LibraryObjectMeta = {
       ...existing,
-      ...meta,
       hash: meta.hash.toLowerCase(),
+      algo: meta.algo,
+      size: meta.size,
+      kind: meta.kind,
       addedAt: existing?.addedAt ?? meta.addedAt ?? new Date().toISOString(),
       verified: meta.verified ?? true,
     };
+    // 仅覆盖新提供的已定义字段，避免调用方未提供的可选元数据（如 side/modId/version/format）覆盖已有值
+    for (const [key, value] of Object.entries(meta)) {
+      if (value !== undefined && key !== 'addedAt' && key !== 'verified' && key !== 'hash') {
+        (merged as unknown as Record<string, unknown>)[key] = value;
+      }
+    }
+    index.objects[meta.hash] = merged;
     this.indexDirty = true;
   }
 
@@ -252,6 +275,7 @@ export class ResourceLibrary {
     hooks?: { signal?: AbortSignal; onBytes?: (delta: number) => void },
   ): Promise<'existing' | 'downloaded'> {
     const { task, hash, algo } = await this.planObjectTask(spec);
+    const extras = { side: spec.side, modId: spec.modId, version: spec.version, format: spec.format };
     if (!task) {
       const meta = await this.loadIndex();
       if (!meta.objects[hash]) {
@@ -264,7 +288,19 @@ export class ResourceLibrary {
           name: spec.name,
           source: spec.source,
           url: spec.url,
+          ...extras,
         });
+      } else if (spec.side !== undefined || spec.modId !== undefined || spec.version !== undefined || spec.format !== undefined) {
+        // 对象已存在但之前可能没有侧信息（例如早期下载）：补全元数据
+        const existing = meta.objects[hash]!;
+        if (
+          (spec.side !== undefined && existing.side === undefined) ||
+          (spec.modId !== undefined && existing.modId === undefined) ||
+          (spec.version !== undefined && existing.version === undefined) ||
+          (spec.format !== undefined && existing.format === undefined)
+        ) {
+          await this.registerObject({ ...existing, ...extras });
+        }
       }
       return 'existing';
     }
@@ -278,11 +314,12 @@ export class ResourceLibrary {
       name: spec.name,
       source: spec.source,
       url: spec.url,
+      ...extras,
     });
     return 'downloaded';
   }
 
-  async addBuffer(buffer: Buffer, meta: { kind: ObjectKind; name?: string; source?: string; algo?: HashAlgo }): Promise<string> {
+  async addBuffer(buffer: Buffer, meta: { kind: ObjectKind; name?: string; source?: string; algo?: HashAlgo } & LibraryObjectExtra): Promise<string> {
     const algo = meta.algo ?? 'sha1';
     const hash = crypto.createHash(algo).update(buffer).digest('hex');
     const dest = this.objectPath(hash);
@@ -292,12 +329,23 @@ export class ResourceLibrary {
       await fsp.writeFile(temp, buffer);
       await fsp.rename(temp, dest);
     }
-    await this.registerObject({ hash, algo, size: buffer.byteLength, kind: meta.kind, name: meta.name, source: meta.source });
+    await this.registerObject({
+      hash,
+      algo,
+      size: buffer.byteLength,
+      kind: meta.kind,
+      name: meta.name,
+      source: meta.source,
+      side: meta.side,
+      modId: meta.modId,
+      version: meta.version,
+      format: meta.format,
+    });
     return hash;
   }
 
   /** 以指定哈希（SHA1）写入对象；内容与哈希不一致时拒绝写入 */
-  async putBufferWithHash(buffer: Buffer, sha1: string, meta: { kind: ObjectKind; name?: string; source?: string }): Promise<string> {
+  async putBufferWithHash(buffer: Buffer, sha1: string, meta: { kind: ObjectKind; name?: string; source?: string } & LibraryObjectExtra): Promise<string> {
     const actual = crypto.createHash('sha1').update(buffer).digest('hex');
     const expected = sha1.toLowerCase();
     if (actual !== expected) {
@@ -313,11 +361,22 @@ export class ResourceLibrary {
       await fsp.writeFile(temp, buffer);
       await fsp.rename(temp, dest);
     }
-    await this.registerObject({ hash: expected, algo: 'sha1', size: buffer.byteLength, kind: meta.kind, name: meta.name, source: meta.source });
+    await this.registerObject({
+      hash: expected,
+      algo: 'sha1',
+      size: buffer.byteLength,
+      kind: meta.kind,
+      name: meta.name,
+      source: meta.source,
+      side: meta.side,
+      modId: meta.modId,
+      version: meta.version,
+      format: meta.format,
+    });
     return expected;
   }
 
-  async putFile(sourcePath: string, meta: { kind: ObjectKind; name?: string; source?: string; algo?: HashAlgo }): Promise<string> {
+  async putFile(sourcePath: string, meta: { kind: ObjectKind; name?: string; source?: string; algo?: HashAlgo } & LibraryObjectExtra): Promise<string> {
     const buffer = await fsp.readFile(sourcePath);
     return this.addBuffer(buffer, meta);
   }

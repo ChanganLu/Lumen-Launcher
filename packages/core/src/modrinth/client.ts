@@ -17,6 +17,8 @@ export interface ModrinthSearchHit {
   versions?: string[];
   loaders?: string[];
   author?: string;
+  client_side?: string | null;
+  server_side?: string | null;
 }
 
 export interface ModrinthSearchResult {
@@ -36,6 +38,9 @@ export interface ModrinthProject {
   downloads?: number;
   game_versions?: string[];
   loaders?: string[];
+  /** 模组适用侧（required / optional / unsupported） */
+  client_side?: string | null;
+  server_side?: string | null;
 }
 
 export interface ModrinthVersionFile {

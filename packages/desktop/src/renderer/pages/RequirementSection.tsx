@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import type { ImportInspection, ProjectKind, ProjectSearchHit, ProjectVersionsDTO, StabilityChannel } from '../../shared/api';
 import type { LauncherConfig, LockedModFile, Profile, Requirement } from '@lumen/core';
-import { call, formatTime, loaderTypeLabel, newJobId, versionTypeTone } from '../lib';
+import { call, formatTime, loaderTypeLabel, modSideLabel, modSideTone, newJobId, versionTypeTone } from '../lib';
 import { Badge, Spinner, useToast } from '../ui';
 import { LocalImportDialog } from '../LocalImportDialog';
+import { LibraryPickerDialog } from '../LibraryPickerDialog';
 
 export function requirementProjectMatch(req: { source: string; project: string; projectId?: string }, item: { source: string; project: string; projectId?: string }): boolean {
   if (req.source !== item.source) return false;
@@ -32,8 +33,13 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
   const [actionBusy, setActionBusy] = useState<number | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<number | null>(null);
-  const [importPreview, setImportPreview] = useState<{ filePath: string; filename: string; inspection: ImportInspection } | null>(null);
+  const [importPreview, setImportPreview] = useState<
+    | { source: 'file'; filePath: string; filename: string; inspection: ImportInspection }
+    | { source: 'library'; hash: string; filename: string; inspection: ImportInspection }
+    | null
+  >(null);
   const [importPicking, setImportPicking] = useState(false);
+  const [showLibraryPicker, setShowLibraryPicker] = useState(false);
 
   const findUserLock = (req: Requirement): LockedModFile | undefined =>
     userLocked.find((item) => requirementProjectMatch(req, item) && (req.mode !== 'pinned' || !req.pinnedVersionId || item.versionId === req.pinnedVersionId || true));
@@ -125,7 +131,7 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
         kind,
         filePath,
       });
-      setImportPreview(preview);
+      setImportPreview({ source: 'file', ...preview });
     } catch (error) {
       toast.error(error, '检查本地文件失败');
     } finally {
@@ -133,17 +139,42 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
     }
   };
 
-  const confirmLocalImport = async (force: boolean) => {
-    if (!importPreview) return;
+  const chooseLibraryObject = async (hash: string) => {
     try {
-      await call<Profile>('profiles.importFile', {
+      const res = await call<{ inspection: ImportInspection; filename: string; hash: string }>('profiles.inspectLibraryImport', {
         id: profile.id,
         kind,
-        filePath: importPreview.filePath,
-        force,
-        jobId: `import-${newJobId()}`,
+        hash,
       });
-      toast.success(force ? `已强制导入「${importPreview.filename}」（不兼容文件）` : `已导入「${importPreview.filename}」`);
+      setShowLibraryPicker(false);
+      setImportPreview({ source: 'library', hash: res.hash, filename: res.filename, inspection: res.inspection });
+    } catch (error) {
+      toast.error(error, '检查资源库对象失败');
+    }
+  };
+
+  const confirmLocalImport = async (force: boolean) => {
+    if (!importPreview) return;
+    const preview = importPreview;
+    try {
+      if (preview.source === 'library') {
+        await call<Profile>('profiles.importLibraryObject', {
+          id: profile.id,
+          kind,
+          hash: preview.hash,
+          force,
+          jobId: `import-${newJobId()}`,
+        });
+      } else {
+        await call<Profile>('profiles.importFile', {
+          id: profile.id,
+          kind,
+          filePath: preview.filePath,
+          force,
+          jobId: `import-${newJobId()}`,
+        });
+      }
+      toast.success(force ? `已强制导入「${preview.filename}」（不兼容文件）` : `已从${preview.source === 'library' ? '资源库' : '本地文件'}导入「${preview.filename}」`);
       setImportPreview(null);
     } catch (error) {
       toast.error(error, `导入${title}失败`);
@@ -178,7 +209,10 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
           </div>
         </div>
         <div className="inline-row">
-          <button className="btn btn-small" onClick={() => void pickLocalImport()} disabled={vanillaBlocked || importPicking} data-testid={`import-local-${kind}-btn`} title={vanillaBlocked ? '原版配置不能导入模组' : '从本地文件导入，导入前会检查版本/加载器兼容性'}>
+          <button className="btn btn-small btn-primary" onClick={() => setShowLibraryPicker(true)} disabled={vanillaBlocked} data-testid={`import-library-${kind}-btn`} title={vanillaBlocked ? '原版配置不能导入模组' : '从内容寻址资源库选择已保存的模组/资源包'}>
+            {`从资源库导入${isMod ? '模组' : '资源包'}`}
+          </button>
+          <button className="btn btn-small" onClick={() => void pickLocalImport()} disabled={vanillaBlocked || importPicking} data-testid={`import-local-${kind}-btn`} title={vanillaBlocked ? '原版配置不能导入模组' : '选择本地文件：检查后加入资源库并导入当前配置'}>
             {importPicking ? '检查中…' : `从本地文件导入${isMod ? '模组' : '资源包'}`}
           </button>
           <button className="btn btn-primary btn-small" onClick={() => setShowAdd((v) => !v)} disabled={vanillaBlocked} data-testid={`add-${kind}-btn`} title={vanillaBlocked ? '原版配置不能添加模组' : undefined}>
@@ -210,6 +244,7 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                       {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
                       {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
                       {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
+                      {isMod ? <Badge tone={modSideTone(req.local?.side ?? lock?.side)}>{modSideLabel(req.local?.side ?? lock?.side)}</Badge> : null}
                     </div>
                     <div className="req-status">
                       {lock ? (
@@ -360,6 +395,14 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
         </div>
       )}
 
+      {showLibraryPicker ? (
+        <LibraryPickerDialog
+          kind={kind}
+          title={isMod ? '从资源库导入模组' : '从资源库导入资源包'}
+          onPick={chooseLibraryObject}
+          onClose={() => setShowLibraryPicker(false)}
+        />
+      ) : null}
       {importPreview ? (
         <LocalImportDialog
           targetLabel={`配置「${profile.name}」（MC ${profile.minecraft} · ${loaderTypeLabel(profile.loader.type)}）`}
@@ -523,6 +566,7 @@ function AddRequirementPanel({
                   {hit.title}
                   <span className="req-slug">{hit.slug}</span>
                   {hit.projectType !== kind ? <Badge tone="amber">{hit.projectType}</Badge> : null}
+                  {kind === 'mod' && hit.side ? <Badge tone={modSideTone(hit.side)}>{modSideLabel(hit.side)}</Badge> : null}
                 </div>
                 <div className="search-hit-desc">{hit.description}</div>
                 <div className="search-hit-meta">

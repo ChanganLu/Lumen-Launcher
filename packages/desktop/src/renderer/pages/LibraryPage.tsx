@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { JobProgress, RebuildResultDTO } from '../../shared/api';
+import type { ImportInspection, ImportKind, JobProgress, RebuildResultDTO } from '../../shared/api';
 import type { LibraryStats } from '@lumen/core';
-import { call, formatBytes, formatTime, newJobId, shortHash } from '../lib';
+import { call, formatBytes, formatTime, modSideLabel, modSideTone, newJobId, shortHash } from '../lib';
 import { Badge, ProgressBar, Spinner, useToast } from '../ui';
 
 const KIND_LABELS: Record<string, string> = {
@@ -27,6 +27,7 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [rebuilding, setRebuilding] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -48,6 +49,29 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
   useEffect(() => {
     void load();
   }, [load]);
+
+  const importLocalFile = async () => {
+    setImporting(true);
+    try {
+      const filePath = await call<string | null>('dialog.pickFile', {
+        title: '导入本地模组或资源包到资源库',
+        filters: [
+          { name: '模组 / 资源包', extensions: ['jar', 'zip', 'mcpack'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (!filePath) return;
+      const result = await call<{ hash: string; kind: ImportKind; filename: string; inspection: ImportInspection }>('library.importFile', { filePath });
+      const kindLabel = result.kind === 'mod' ? '模组' : '资源包';
+      const sideLabel = result.kind === 'mod' ? ` · ${modSideLabel(result.inspection.side)}` : '';
+      toast.success(`已导入资源库：${result.filename}（${kindLabel}${sideLabel}，${formatBytes(result.inspection.size)}）`);
+      await load();
+    } catch (error) {
+      toast.error(error, '导入本地文件到资源库失败');
+    } finally {
+      setImporting(false);
+    }
+  };
 
   const rebuild = async () => {
     const id = `rebuild-${newJobId()}`;
@@ -99,9 +123,14 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
           <h1>资源库</h1>
           <p className="page-sub">按内容寻址存储全部不可变对象（游戏本体、依赖库、资源、模组、资源包、服务端）。资源库永远不会被自动清理。</p>
         </div>
-        <button className="btn btn-primary" onClick={() => void rebuild()} disabled={rebuilding} data-testid="rebuild-index-btn">
-          {rebuilding ? '重建中…' : '重建索引'}
-        </button>
+        <div className="inline-row">
+          <button className="btn" onClick={() => void importLocalFile()} disabled={importing} data-testid="library-import-btn" title="把本地模组/资源包保存到资源库（不立即关联 Profile），之后可在配置或服务端中从资源库导入">
+            {importing ? '导入中…' : '导入本地文件到资源库…'}
+          </button>
+          <button className="btn btn-primary" onClick={() => void rebuild()} disabled={rebuilding} data-testid="rebuild-index-btn">
+            {rebuilding ? '重建中…' : '重建索引'}
+          </button>
+        </div>
       </header>
 
       <div className="banner banner-info">
@@ -182,6 +211,11 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
                         <Badge tone={entry.kind === 'other' ? 'amber' : entry.kind === 'server' ? 'purple' : entry.kind === 'mod' || entry.kind === 'resourcepack' ? 'green' : 'default'}>
                           {KIND_LABELS[entry.kind] ?? entry.kind}
                         </Badge>
+                        {entry.kind === 'mod' ? (
+                          <Badge tone={modSideTone(entry.side)} title="模组适用侧：仅客户端 / 仅服务端 / 双端 / 未知">
+                            {modSideLabel(entry.side)}
+                          </Badge>
+                        ) : null}
                         {entry.verified === false ? <Badge tone="red" title="文件名与内容哈希不一致">损坏</Badge> : null}
                       </td>
                       <td>
@@ -190,6 +224,9 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
                         </div>
                         <div className="table-sub mono" title={entry.hash}>
                           {entry.hash.slice(0, 16)}…{entry.source ? ` · ${entry.source}` : ''}
+                          {entry.kind === 'mod' && (entry.modId || entry.version)
+                            ? ` · ${[entry.modId, entry.version].filter(Boolean).join(' ')}`
+                            : ''}
                         </div>
                       </td>
                       <td className="mono" title={entry.hash}>

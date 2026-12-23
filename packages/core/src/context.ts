@@ -11,7 +11,7 @@ import { AuthService, type AccountListResult, type DeviceLoginOptions } from './
 import type { DeviceCodeInfo } from './auth/microsoft';
 import type { PublicAccount } from './auth/accountStore';
 import { copyDirectory, isSubPath } from './fsutil';
-import { inspectImportBytes, type ImportInspection, type ImportKind } from './importer/inspect';
+import { inspectImportBytes, inspectImportMetadata, pickLibraryFileName, type ImportInspection, type ImportKind } from './importer/inspect';
 import { loadPackFormatTable } from './importer/packFormats';
 import { cfLoaderName, cfLoaderType, CurseForgeClient, CF_CLASS_RESOURCE_PACKS, CF_CLASS_MODS, type CfFile, type CfMod } from './curseforge/client';
 import { errorMessage, LauncherError, toUserFacingError, type UserFacingError } from './errors';
@@ -43,9 +43,11 @@ import { detectPlatform, type PlatformInfo } from './platform';
 import { ProfileStore } from './profile/profileStore';
 import { ProfileResolver } from './profile/resolver';
 import {
+  modSideFromModrinth,
   normalizeProfile,
   normalizeRequirement,
   type LoaderType,
+  type ModSide,
   type Profile,
   type Requirement,
 } from './profile/schema';
@@ -86,6 +88,7 @@ export interface ProjectSearchHit {
   iconUrl?: string | null;
   downloads?: number;
   projectType: string;
+  side?: ModSide;
 }
 
 export interface ProjectVersionOption {
@@ -115,6 +118,21 @@ export interface LibraryStats {
   usedObjects: number;
   usageComputedAt: string;
   entries: LibraryEntryView[];
+}
+
+/** 资源库中可供导入到 Profile / 服务端的模组或资源包对象 */
+export interface LibraryFileCandidate {
+  hash: string;
+  algo: string;
+  size: number;
+  name?: string;
+  source?: string;
+  addedAt: string;
+  verified?: boolean;
+  side?: ModSide;
+  modId?: string;
+  version?: string;
+  format?: string;
 }
 
 export interface ProfilePatch {
@@ -184,7 +202,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.4.0';
+    this.launcherVersion = options.launcherVersion ?? '0.5.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -320,7 +338,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.4.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.5.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -330,7 +348,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.4.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.5.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -579,7 +597,7 @@ export class LauncherContext {
       });
     }
     const packFormats = kind === 'resourcepack' ? await loadPackFormatTable(this.dataDir, profile.minecraft, this.http, this.logger) : {};
-    const inspection = inspectImportBytes(bytes, filename, kind, { minecraft: profile.minecraft, loader: profile.loader }, packFormats);
+    const inspection = inspectImportBytes(bytes, filename, kind, { minecraft: profile.minecraft, loader: profile.loader, environment: 'client' }, packFormats);
     return { inspection, filePath, filename };
   }
 
@@ -619,11 +637,31 @@ export class LauncherContext {
         cause: error,
       });
     }
-    await this.library.addBuffer(bytes, { kind: kind === 'mod' ? 'mod' : 'resourcepack', name: filename, source: 'local' });
+    await this.library.addBuffer(bytes, {
+      kind: kind === 'mod' ? 'mod' : 'resourcepack',
+      name: filename,
+      source: 'local',
+      side: kind === 'mod' ? inspection.side ?? 'unknown' : undefined,
+      modId: inspection.modId,
+      version: inspection.version,
+      format: inspection.format,
+    });
     await this.library.saveIndex();
+    const requirement = this.buildLocalRequirement(kind, inspection, filename);
+    try {
+      const updated = await this.addRequirement(profileId, kind, requirement, options);
+      return { profile: updated, inspection };
+    } catch (error) {
+      // 重复条目等失败：不留下未知的临时状态（资源库对象保留，不会自动删除）
+      throw error;
+    }
+  }
+
+  /** 由导入检查结果构造 source='local' 的需求（文件本体已在资源库中） */
+  private buildLocalRequirement(kind: ImportKind, inspection: ImportInspection, filename: string): Partial<Requirement> {
     const baseName = filename.replace(/\.[^.]+$/, '') || filename;
     const project = `local:${inspection.modId ?? baseName}`;
-    const requirement: Partial<Requirement> = {
+    return {
       source: 'local',
       project,
       title: inspection.name ?? (kind === 'resourcepack' ? baseName : filename),
@@ -638,17 +676,238 @@ export class LauncherContext {
         format: inspection.format,
         modId: inspection.modId,
         version: inspection.version,
+        ...(kind === 'mod' ? { side: inspection.side ?? 'unknown' } : {}),
         allowIncompatible: !inspection.compatible,
         reasons: inspection.reasons,
       },
     };
-    try {
-      const updated = await this.addRequirement(profileId, kind, requirement, options);
-      return { profile: updated, inspection };
-    } catch (error) {
-      // 重复条目等失败：不留下未知的临时状态（资源库对象保留，不会自动删除）
-      throw error;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 资源库导入（按内容寻址从资源库直接选模组/资源包；与本地文件导入共用检查规则）
+  // ---------------------------------------------------------------------------
+
+  /** 补全/更新资源库对象的模组元数据（side / modId / version / format）；返回资源库索引是否有改动 */
+  private async annotateLibraryMeta(meta: LibraryObjectMeta, inspection: ImportInspection): Promise<boolean> {
+    const patch: Partial<LibraryObjectMeta> = {};
+    if (inspection.kind === 'mod' && meta.side === undefined) {
+      patch.side = inspection.recognized ? inspection.side ?? 'unknown' : 'unknown';
     }
+    if (inspection.modId && meta.modId === undefined) patch.modId = inspection.modId;
+    if (inspection.version && meta.version === undefined) patch.version = inspection.version;
+    if (inspection.format && inspection.format !== 'unknown' && meta.format === undefined) patch.format = inspection.format;
+    if (Object.keys(patch).length === 0) return false;
+    await this.library.registerObject({ ...meta, ...patch });
+    return true;
+  }
+
+  /** 读取资源库中指定类型的对象并检查类型；不存在/类型不符时抛可读错误 */
+  private async readLibraryObject(kind: ImportKind, hash: string): Promise<{ meta: LibraryObjectMeta; bytes: Buffer }> {
+    const index = await this.library.loadIndex();
+    const clean = hash.trim().toLowerCase();
+    const meta = index.objects[clean] ?? Object.values(index.objects).find((o) => o.hash.toLowerCase() === clean);
+    if (!meta) {
+      throw new LauncherError(`资源库中找不到对象：${hash}`, {
+        code: 'LIBRARY_OBJECT_NOT_FOUND',
+        suggestion: '请刷新资源库列表后重试；对象可能已被手动删除。',
+      });
+    }
+    if (meta.kind !== kind) {
+      throw new LauncherError(`资源库对象「${meta.name ?? meta.hash.slice(0, 12)}」不是${kind === 'mod' ? '模组' : '资源包'}（类型：${meta.kind}）`, {
+        code: 'LIBRARY_KIND_MISMATCH',
+        suggestion: `请选择类型为${kind === 'mod' ? '模组' : '资源包'}的资源库对象。`,
+      });
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await this.library.readObjectBuffer(meta.hash);
+    } catch (error) {
+      throw new LauncherError(`资源库对象文件缺失：${meta.name ?? meta.hash}（${errorMessage(error)}）`, {
+        code: 'LIBRARY_OBJECT_MISSING',
+        suggestion: '请运行“重建索引”检查资源库，或重新导入该文件。',
+        cause: error,
+      });
+    }
+    return { meta, bytes };
+  }
+
+  /** 读取资源库中模组/资源包对象的元数据；旧对象缺少 side 时读取文件补充（不删除任何对象） */
+  private async enrichModMeta(meta: LibraryObjectMeta): Promise<LibraryObjectMeta> {
+    if (meta.kind !== 'mod' || meta.side !== undefined) return meta;
+    try {
+      const bytes = await this.library.readObjectBuffer(meta.hash);
+      const inspection = inspectImportMetadata(bytes, meta.name ?? `${meta.hash.slice(0, 12)}.jar`, 'mod');
+      if (inspection.recognized) {
+        const patch: Partial<LibraryObjectMeta> = {
+          side: inspection.side ?? 'unknown',
+          ...(meta.modId ? {} : inspection.modId ? { modId: inspection.modId } : {}),
+          ...(meta.version ? {} : inspection.version ? { version: inspection.version } : {}),
+          ...(meta.format ? {} : inspection.format && inspection.format !== 'unknown' ? { format: inspection.format } : {}),
+        };
+        await this.library.registerObject({ ...meta, ...patch });
+        return { ...meta, ...patch };
+      }
+      await this.library.registerObject({ ...meta, side: 'unknown' });
+      return { ...meta, side: 'unknown' };
+    } catch {
+      return meta;
+    }
+  }
+
+  /** 列出资源库中可导入的模组或资源包对象（模组会标注适用侧：client/server/both/unknown） */
+  async listLibraryFiles(kind: ImportKind): Promise<LibraryFileCandidate[]> {
+    const index = await this.library.loadIndex();
+    let dirty = false;
+    const list: LibraryFileCandidate[] = [];
+    for (const original of Object.values(index.objects)) {
+      if (original.kind !== kind) continue;
+      let meta = original;
+      if (kind === 'mod' && meta.side === undefined) {
+        meta = await this.enrichModMeta(meta);
+        dirty = true;
+      }
+      list.push({
+        hash: meta.hash,
+        algo: meta.algo,
+        size: meta.size,
+        name: meta.name,
+        source: meta.source,
+        addedAt: meta.addedAt,
+        verified: meta.verified,
+        ...(kind === 'mod' ? { side: meta.side ?? 'unknown' } : {}),
+        modId: meta.modId,
+        version: meta.version,
+        format: meta.format,
+      });
+    }
+    if (dirty) await this.library.saveIndex();
+    list.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || (a.name ?? '').localeCompare(b.name ?? ''));
+    return list;
+  }
+
+  /** 把本地文件导入资源库（不关联任何 Profile/服务端）；自动识别模组或资源包并记录适用侧/元数据 */
+  async importFileToLibrary(filePath: string): Promise<{ hash: string; kind: ImportKind; filename: string; inspection: ImportInspection }> {
+    const filename = path.basename(filePath);
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(filePath);
+    } catch (error) {
+      throw new LauncherError(`无法读取文件：${filePath}（${errorMessage(error)}）`, {
+        code: 'IMPORT_FILE_NOT_FOUND',
+        suggestion: '请确认文件路径存在且可读取。',
+        cause: error,
+      });
+    }
+    let kind: ImportKind = 'mod';
+    let inspection = inspectImportMetadata(bytes, filename, 'mod');
+    if (!inspection.recognized) {
+      const rpInspection = inspectImportMetadata(bytes, filename, 'resourcepack');
+      if (rpInspection.recognized) {
+        kind = 'resourcepack';
+        inspection = rpInspection;
+      } else {
+        throw new LauncherError(`无法识别「${filename}」为模组或资源包`, {
+          code: 'IMPORT_UNRECOGNIZED',
+          suggestion:
+            '模组文件（.jar/.zip）需要包含 fabric.mod.json / quilt.mod.json / META-INF/mods.toml / META-INF/neoforge.mods.toml / mcmod.info；资源包（.zip）需要包含 pack.mcmeta。',
+        });
+      }
+    }
+    const hash = await this.library.addBuffer(bytes, {
+      kind,
+      name: filename,
+      source: 'local',
+      side: kind === 'mod' ? inspection.side ?? 'unknown' : undefined,
+      modId: inspection.modId,
+      version: inspection.version,
+      format: inspection.format,
+    });
+    await this.library.saveIndex();
+    return { hash, kind, filename, inspection };
+  }
+
+  /** 检查资源库中的模组/资源包与当前 Profile 的兼容性（不写入 Profile） */
+  async inspectLibraryImport(
+    profileId: string,
+    kind: ImportKind,
+    hash: string,
+  ): Promise<{ inspection: ImportInspection; filename: string; hash: string }> {
+    const profile = await this.profiles.get(profileId);
+    if (kind === 'mod' && profile.loader.type === 'vanilla') {
+      throw new LauncherError('原版配置不能导入模组', {
+        code: 'LOADER_REQUIRED',
+        suggestion: '请先在“游戏与加载器”中把加载器改为 Fabric / Forge / NeoForge，再导入模组；资源包不受此限制。',
+      });
+    }
+    const { meta, bytes } = await this.readLibraryObject(kind, hash);
+    const provisional = meta.name && /\.(jar|zip|mcpack)$/i.test(meta.name) ? meta.name : `${meta.hash.slice(0, 12)}.${kind === 'mod' ? 'jar' : 'zip'}`;
+    const packFormats = kind === 'resourcepack' ? await loadPackFormatTable(this.dataDir, profile.minecraft, this.http, this.logger) : {};
+    const baseInspection = inspectImportBytes(
+      bytes,
+      provisional,
+      kind,
+      { minecraft: profile.minecraft, loader: profile.loader, environment: 'client' },
+      packFormats,
+    );
+    const filename = pickLibraryFileName(meta, baseInspection);
+    const inspection: ImportInspection = { ...baseInspection, filename };
+    const changed = await this.annotateLibraryMeta(meta, inspection);
+    if (changed || meta.side === undefined) await this.library.saveIndex();
+    return { inspection, filename, hash: meta.hash };
+  }
+
+  /** 从资源库导入模组/资源包到 Profile（与本地文件导入一致：不兼容默认拒绝，需 force 强制导入） */
+  async importLibraryObject(
+    profileId: string,
+    kind: ImportKind,
+    hash: string,
+    options?: { force?: boolean } & JobHooks,
+  ): Promise<{ profile: Profile; inspection: ImportInspection }> {
+    const profile = await this.profiles.get(profileId);
+    if (kind === 'mod' && profile.loader.type === 'vanilla') {
+      throw new LauncherError('原版配置不能导入模组', {
+        code: 'LOADER_REQUIRED',
+        suggestion: '请先在“游戏与加载器”中把加载器改为 Fabric / Forge / NeoForge，再导入模组；资源包不受此限制。',
+      });
+    }
+    const { meta, bytes } = await this.readLibraryObject(kind, hash);
+    const provisional = meta.name && /\.(jar|zip|mcpack)$/i.test(meta.name) ? meta.name : `${meta.hash.slice(0, 12)}.${kind === 'mod' ? 'jar' : 'zip'}`;
+    const packFormats = kind === 'resourcepack' ? await loadPackFormatTable(this.dataDir, profile.minecraft, this.http, this.logger) : {};
+    const baseInspection = inspectImportBytes(
+      bytes,
+      provisional,
+      kind,
+      { minecraft: profile.minecraft, loader: profile.loader, environment: 'client' },
+      packFormats,
+    );
+    const filename = pickLibraryFileName(meta, baseInspection);
+    const inspection: ImportInspection = { ...baseInspection, filename };
+    await this.annotateLibraryMeta(meta, inspection);
+    if (!inspection.compatible && !options?.force) {
+      await this.library.saveIndex();
+      throw new LauncherError(`无法导入「${filename}」：${inspection.reasons.join('；') || '文件与当前配置不兼容'}`, {
+        code: 'IMPORT_INCOMPATIBLE',
+        suggestion:
+          '可确认后选择“强制导入”（启动时若确实不匹配将由游戏/加载器报错）；或更换匹配当前 Minecraft 版本与加载器的文件，或调整配置的版本/加载器后重试。',
+        details: { reasons: inspection.reasons, inspection },
+      });
+    }
+    // 本地导入条目以 SHA1 作为主键：若资源库中该对象仅以其它哈希算法入库（如 sha256/sha512），补写一份 SHA1 对象
+    if (!(await this.library.hasObject(inspection.sha1, bytes.length))) {
+      await this.library.addBuffer(bytes, {
+        kind,
+        name: filename,
+        source: meta.source ?? 'library',
+        side: kind === 'mod' ? inspection.side ?? 'unknown' : undefined,
+        modId: inspection.modId,
+        version: inspection.version,
+        format: inspection.format,
+      });
+    }
+    await this.library.saveIndex();
+    const requirement = this.buildLocalRequirement(kind, inspection, filename);
+    const updated = await this.addRequirement(profileId, kind, requirement, options);
+    return { profile: updated, inspection };
   }
 
   async addRequirement(profileId: string, kind: ProjectKind, input: Partial<Requirement>, hooks?: JobHooks): Promise<Profile> {
@@ -767,6 +1026,7 @@ export class LauncherContext {
       iconUrl: hit.icon_url ?? null,
       downloads: hit.downloads,
       projectType: hit.project_type,
+      ...(kind === 'mod' ? { side: modSideFromModrinth(hit) } : {}),
     }));
   }
 
@@ -936,6 +1196,14 @@ export class LauncherContext {
 
   installServerMods(id: string, hooks?: ServerHooks): Promise<ServerDetails> {
     return this.servers.installServerMods(id, hooks);
+  }
+
+  inspectServerLibraryMod(id: string, hash: string): Promise<ImportInspection> {
+    return this.servers.inspectServerLibraryMod(id, hash);
+  }
+
+  importServerLibraryMod(id: string, hash: string, options?: { force?: boolean } & ServerHooks): Promise<{ server: ServerDetails; inspection: ImportInspection }> {
+    return this.servers.importServerLibraryMod(id, hash, options);
   }
 
   /** 列出某个加载器可用于指定 Minecraft 版本的版本（默认版本为推荐/最新稳定） */

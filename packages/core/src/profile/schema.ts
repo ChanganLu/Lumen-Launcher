@@ -6,6 +6,48 @@ export type LoaderType = 'vanilla' | 'fabric' | 'forge' | 'neoforge';
 export type SupportedLoaderType = 'vanilla' | 'fabric';
 export type ModSource = 'modrinth' | 'curseforge' | 'local';
 
+/** 模组适用侧：仅客户端 / 仅服务端 / 双端 / 未知 */
+export type ModSide = 'client' | 'server' | 'both' | 'unknown';
+
+export function normalizeModSide(value: unknown): ModSide | undefined {
+  return value === 'client' || value === 'server' || value === 'both' || value === 'unknown' ? value : undefined;
+}
+
+export function modSideLabel(side: ModSide | undefined | null): string {
+  switch (side) {
+    case 'client':
+      return '仅客户端';
+    case 'server':
+      return '仅服务端';
+    case 'both':
+      return '客户端 + 服务端';
+    case 'unknown':
+      return '未知';
+    default:
+      return '未知';
+  }
+}
+
+/** Fabric 的 environment 字段：client / server / *（缺省或无效按 * 处理，即双端） */
+export function modSideFromFabricEnvironment(value: unknown): ModSide {
+  if (value === 'client') return 'client';
+  if (value === 'server') return 'server';
+  return 'both';
+}
+
+/** Modrinth 项目的 client_side / server_side（required / optional / unsupported）→ 适用侧 */
+export function modSideFromModrinth(project: { client_side?: string | null; server_side?: string | null }): ModSide {
+  const c = typeof project.client_side === 'string' ? project.client_side.toLowerCase() : '';
+  const sv = typeof project.server_side === 'string' ? project.server_side.toLowerCase() : '';
+  if (!c && !sv) return 'unknown';
+  const clientOk = c === 'required' || c === 'optional';
+  const serverOk = sv === 'required' || sv === 'optional';
+  if (clientOk && serverOk) return 'both';
+  if (clientOk) return 'client';
+  if (serverOk) return 'server';
+  return 'unknown';
+}
+
 /** 本地导入的模组 / 资源包文件信息（导入时已检查版本并保存到资源库） */
 export interface LocalFileInfo {
   filename: string;
@@ -16,6 +58,8 @@ export interface LocalFileInfo {
   format?: string;
   modId?: string;
   version?: string;
+  /** 模组适用侧（仅客户端 / 仅服务端 / 双端 / 未知）；资源包无此字段 */
+  side?: ModSide;
   /** 是否在版本/加载器不匹配时被用户强制导入（启动时若真的不兼容由游戏报错） */
   allowIncompatible?: boolean;
   reasons?: string[];
@@ -67,6 +111,8 @@ export interface LockedModFile {
   dependencyOf?: string;
   /** 本地导入文件（source === 'local'） */
   local?: LocalFileInfo;
+  /** 模组适用侧（Modrinth 项目元数据 / 本地导入元数据） */
+  side?: ModSide;
 }
 
 export interface LockedLibrary {
@@ -181,6 +227,8 @@ export function normalizeRequirement(raw: unknown, kind: RequirementKind): Requi
     if (typeof raw.format === 'string' && raw.format) local.format = raw.format;
     if (typeof raw.modId === 'string' && raw.modId) local.modId = raw.modId;
     if (typeof raw.version === 'string' && raw.version) local.version = raw.version;
+    const side = normalizeModSide(raw.side);
+    if (side && kind === 'mod') local.side = side;
     if (raw.allowIncompatible === true) local.allowIncompatible = true;
     if (Array.isArray(raw.reasons)) local.reasons = raw.reasons.filter((r): r is string => typeof r === 'string');
     requirement.mode = 'pinned';
