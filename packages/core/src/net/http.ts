@@ -26,7 +26,7 @@ export const nodeFetch: FetchLike = (url, init) => {
   return fetch(url, init as RequestInit | undefined) as unknown as Promise<FetchResponseLike>;
 };
 
-export const DEFAULT_USER_AGENT = 'LumenLauncher/0.7.1 (Minecraft Java Edition launcher; +https://github.com/lumen-launcher)';
+export const DEFAULT_USER_AGENT = 'LumenLauncher/0.8.0 (Minecraft Java Edition launcher; +https://github.com/lumen-launcher)';
 
 export class HttpStatusError extends Error {
   readonly status: number;

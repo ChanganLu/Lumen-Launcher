@@ -2260,3 +2260,12 @@ summary:focus-visible {
 .world-seed {
   word-break: break-all;
 }
+
+/* 手动覆盖：不匹配但仍可强制选择的版本 */
+.version-option.mismatch-option {
+  border: 1px dashed var(--border);
+  opacity: 0.9;
+}
+.version-option.mismatch-option:hover {
+  opacity: 1;
+}

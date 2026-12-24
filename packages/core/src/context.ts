@@ -51,7 +51,7 @@ import { silentLogger, type Logger } from './logger';
 import { JavaRuntimeService } from './mojang/javaRuntime';
 import { MojangService, type VersionManifest } from './mojang/mojangService';
 import { ModrinthClient, type ModrinthProjectType } from './modrinth/client';
-import { filterVersionsForProfile, pickPrimaryFile, sortVersionsNewestFirst, type ProjectKind, type StabilityChannel } from './modrinth/select';
+import { gameVersionMatch, pickPrimaryFile, sortVersionsNewestFirst, versionProfileMatch, type GameVersionMatch, type ProjectKind, type StabilityChannel } from './modrinth/select';
 import { Downloader } from './net/downloader';
 import type { FetchLike } from './net/http';
 import { HttpClient } from './net/http';
@@ -122,7 +122,12 @@ export interface ProjectVersionOption {
   loaders: string[];
   datePublished?: string;
   filename?: string;
+  /** 是否与当前 Profile 匹配（加载器匹配且游戏版本为精确或同大版本族） */
   matchesProfile: boolean;
+  /** 游戏版本匹配级别：exact（精确）/ major（同大版本族，如 26.4 → 26.4.1）/ none（不匹配，仍可手动强制选择） */
+  matchLevel?: GameVersionMatch;
+  /** 加载器是否匹配（资源包恒为 true；不匹配的版本仍可手动强制选择） */
+  loaderMatch?: boolean;
 }
 
 export interface ProjectVersionsDTO {
@@ -268,7 +273,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.7.1';
+    this.launcherVersion = options.launcherVersion ?? '0.8.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -412,7 +417,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.1'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.8.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -422,7 +427,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.1'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.8.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1127,15 +1132,15 @@ export class LauncherContext {
           suggestion: '请确认项目 slug 是否正确，以及 CurseForge API Key 是否有效。',
         });
       }
-      const files = await cf.listFiles(mod.id, { gameVersion: input.mcVersion, modLoaderType: kind === 'mod' && loaderName ? cfLoaderType(loaderName) ?? undefined : undefined, pageSize: 50, signal: input.signal });
+      // 不按 gameVersion 过滤 API 结果，列出全部文件供手动强制覆盖；用大版本匹配计算匹配标记
+      const files = await cf.listFiles(mod.id, { modLoaderType: kind === 'mod' && loaderName ? cfLoaderType(loaderName) ?? undefined : undefined, pageSize: 50, signal: input.signal });
       const cfLoader = loaderName ? cfLoaderName(loaderName) : null;
       const versions: ProjectVersionOption[] = files
         .sort((a, b) => Date.parse(b.fileDate) - Date.parse(a.fileDate))
         .map((file: CfFile) => {
           const gameVersions = file.gameVersions ?? [];
-          const matchesProfile =
-            gameVersions.includes(input.mcVersion) &&
-            (kind !== 'mod' || !cfLoader || gameVersions.some((v) => v.toLowerCase() === cfLoader.toLowerCase()));
+          const matchLevel = gameVersionMatch(gameVersions, input.mcVersion);
+          const loaderMatch = kind !== 'mod' || !cfLoader || gameVersions.some((v) => v.toLowerCase() === cfLoader.toLowerCase());
           return {
             versionId: String(file.id),
             versionNumber: file.displayName || file.fileName,
@@ -1144,7 +1149,9 @@ export class LauncherContext {
             loaders: cfLoader ? [cfLoader] : [],
             datePublished: file.fileDate,
             filename: file.fileName,
-            matchesProfile,
+            matchesProfile: matchLevel !== 'none' && loaderMatch,
+            matchLevel,
+            loaderMatch,
           };
         });
       return {
@@ -1154,19 +1161,21 @@ export class LauncherContext {
     }
     const project = await this.modrinth.getProject(input.project, { signal: input.signal });
     const all = sortVersionsNewestFirst(await this.modrinth.listVersions(project.id, { signal: input.signal }));
-    const matching = new Set(
-      filterVersionsForProfile(all, { mcVersion: input.mcVersion, loader: loaderName, projectKind: kind }).map((v) => v.id),
-    );
-    const versions: ProjectVersionOption[] = all.map((version) => ({
-      versionId: version.id,
-      versionNumber: version.version_number,
-      versionType: version.version_type,
-      gameVersions: version.game_versions,
-      loaders: version.loaders,
-      datePublished: version.date_published,
-      filename: pickPrimaryFile(version)?.filename,
-      matchesProfile: matching.has(version.id),
-    }));
+    const versions: ProjectVersionOption[] = all.map((version) => {
+      const match = versionProfileMatch(version, { mcVersion: input.mcVersion, loader: loaderName, projectKind: kind });
+      return {
+        versionId: version.id,
+        versionNumber: version.version_number,
+        versionType: version.version_type,
+        gameVersions: version.game_versions,
+        loaders: version.loaders,
+        datePublished: version.date_published,
+        filename: pickPrimaryFile(version)?.filename,
+        matchesProfile: match.matches,
+        matchLevel: match.game,
+        loaderMatch: match.loader,
+      };
+    });
     return {
       project: { source: 'modrinth', id: project.id, slug: project.slug, title: project.title, projectType: project.project_type },
       versions,

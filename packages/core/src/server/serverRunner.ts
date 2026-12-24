@@ -296,6 +296,14 @@ export class ServerRunner {
     if (javaResult.warning) {
       this.appendLog(rs, `[Lumen] 警告：${javaResult.warning}`);
     }
+    for (const mod of details.lockedMods) {
+      if (mod.local?.allowIncompatible) {
+        const reasonText = mod.local.reasons && mod.local.reasons.length > 0 ? `（${mod.local.reasons.join('；')}）` : '';
+        this.appendLog(rs, `[Lumen] 警告：模组 ${mod.title}（${mod.filename}）是强制导入的不兼容文件${reasonText}，服务端可能因此报错。`);
+      } else if (mod.forceReasons && mod.forceReasons.length > 0) {
+        this.appendLog(rs, `[Lumen] 警告：模组 ${mod.title}（${mod.filename}）是手动强制覆盖的不匹配版本（${mod.forceReasons.join('；')}），服务端可能因此报错。`);
+      }
+    }
     this.appendLog(rs, `[Lumen] 启动服务端「${details.name}」端口 ${details.port} · Java ${javaResult.java.version}（${javaPath}）`);
     this.publish(rs);
 

@@ -276,6 +276,8 @@ export class GameLauncher {
       if (item.source === 'local' && item.local?.allowIncompatible) {
         const reasonText = item.local.reasons && item.local.reasons.length > 0 ? `（${item.local.reasons.join('；')}）` : '';
         log(`[Lumen] 警告：${item.title}（${item.filename}）是强制导入的不兼容文件${reasonText}，如果游戏/加载器因此报错，请移除或更换该文件。`);
+      } else if (item.forceReasons && item.forceReasons.length > 0) {
+        log(`[Lumen] 警告：${item.title}（${item.filename}）是手动强制覆盖的不匹配版本（${item.forceReasons.join('；')}），如果游戏/加载器因此报错，请移除或更换该文件。`);
       }
     }
     emitState('preparing', { message: '准备账号凭据…' });

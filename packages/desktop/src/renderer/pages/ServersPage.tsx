@@ -513,6 +513,7 @@ function ServerModsPanel({
                       {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
                       {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
                       {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
+                      {lock?.forceReasons && lock.forceReasons.length > 0 ? <Badge tone="red">强制覆盖（不匹配）</Badge> : null}
                       {side ? <Badge tone={modSideTone(side)}>{modSideLabel(side)}</Badge> : null}
                     </div>
                     <div className="req-status">
@@ -532,6 +533,11 @@ function ServerModsPanel({
                     {req.source === 'local' && req.local?.allowIncompatible ? (
                       <div className="req-local-reasons">
                         导入时版本检查未通过，已由用户强制导入{req.local.reasons && req.local.reasons.length > 0 ? `：${req.local.reasons.join('；')}` : ''}。服务端启动时若确实不匹配将由游戏/加载器报错。
+                      </div>
+                    ) : null}
+                    {lock?.forceReasons && lock.forceReasons.length > 0 ? (
+                      <div className="req-local-reasons">
+                        手动强制覆盖的不匹配版本：{lock.forceReasons.join('；')}。服务端启动时若确实不兼容将由游戏/加载器报错。
                       </div>
                     ) : null}
                   </div>

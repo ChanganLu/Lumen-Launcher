@@ -25,6 +25,7 @@ import type { ModrinthClient, ModrinthProject, ModrinthVersion } from '../modrin
 import {
   channelRank,
   filterVersionsForProfile,
+  gameVersionMatch,
   pickPrimaryFile,
   selectVersionForProfile,
   stabilityRank,
@@ -136,7 +137,7 @@ function cfReleaseTypeName(releaseType: number): LockedModFile['versionType'] {
 
 function cfFileMatches(file: CfFile, mcVersion: string, loaderName: string | null, kind: ProjectKind): boolean {
   const versions = file.gameVersions ?? [];
-  if (!versions.includes(mcVersion)) return false;
+  if (gameVersionMatch(versions, mcVersion) === 'none') return false;
   if (kind === 'mod' && loaderName) {
     return versions.some((v) => v.toLowerCase() === loaderName.toLowerCase());
   }
@@ -547,6 +548,7 @@ export class ProfileResolver {
 
     let version: ModrinthVersion;
     let project: ModrinthProject;
+    let forceReasons: string[] = [];
 
     if (req.mode === 'pinned' && req.pinnedVersionId) {
       version = await this.modrinth.getVersion(req.pinnedVersionId, { signal });
@@ -557,28 +559,22 @@ export class ProfileResolver {
           suggestion: '请重新展开手动覆盖并选择正确的版本。',
         });
       }
-      if (!version.game_versions?.includes(mcVersion)) {
-        throw new LauncherError(
-          `「${versionProject.title}」的所选版本 ${version.version_number} 不支持 Minecraft ${mcVersion}`,
-          {
-            code: 'NO_MATCHING_VERSION',
-            suggestion: `该版本支持的 MC 版本为：${version.game_versions.join('、') || '未知'}。请改选其它版本或调整游戏版本。`,
-          },
-        );
-      }
       if (kind === 'mod') {
         if (!loaderName || loaderType === 'vanilla') {
           throw new LauncherError('原版配置不能添加模组', {
             code: 'LOADER_REQUIRED',
-            suggestion: '请把配置的加载器改为 Fabric，或移除模组。',
+            suggestion: '请把配置的加载器改为 Fabric / Forge / NeoForge，或移除模组。',
           });
         }
-        if (!version.loaders?.includes(loaderName)) {
-          throw new LauncherError(`「${versionProject.title}」的所选版本 ${version.version_number} 不支持加载器 ${loaderName}`, {
-            code: 'NO_MATCHING_VERSION',
-            suggestion: `该版本支持的加载器为：${version.loaders.join('、') || '未知'}。请改选其它版本，或调整配置的加载器。`,
-          });
-        }
+      }
+      // 手动覆盖允许选择任意版本：仅记录不匹配原因（启动时警告，真正是否报错由游戏/加载器决定）；
+      // 大版本族相同（如 26.4 与 26.4.1）视为匹配，不记入强制原因。
+      const mcMatch = gameVersionMatch(version.game_versions, mcVersion);
+      if (mcMatch === 'none') {
+        forceReasons.push(`所选版本未声明支持 Minecraft ${mcVersion}（声明支持：${version.game_versions?.join('、') || '未知'}）`);
+      }
+      if (kind === 'mod' && loaderName && !version.loaders?.includes(loaderName)) {
+        forceReasons.push(`所选版本未声明支持加载器 ${loaderName}（声明支持：${version.loaders?.join('、') || '未知'}）`);
       }
       project = versionProject;
     } else {
@@ -593,11 +589,7 @@ export class ProfileResolver {
           suggestion: `请将「${project.title}」添加到对应的列表中。`,
         });
       }
-      const versions = await this.modrinth.listVersions(project.id, {
-        mcVersion,
-        loader: kind === 'mod' ? loaderName : undefined,
-        signal,
-      });
+      const versions = await this.modrinth.listVersions(project.id, { signal });
       let picked = selectVersionForProfile(versions, { mcVersion, loader: loaderName, projectKind: kind, channel });
       if (!picked) {
         // 诊断：区分“完全没有匹配版本”与“只有 beta/alpha”
@@ -608,7 +600,7 @@ export class ProfileResolver {
             `「${project.title}」没有适用于 Minecraft ${mcVersion}${loaderName && kind === 'mod' ? ` + ${loaderName}` : ''} 的版本`,
             {
               code: 'NO_MATCHING_VERSION',
-              suggestion: '该模组暂不支持当前 MC 版本或加载器。可以更换游戏版本/加载器，或移除该模组。',
+              suggestion: '自动匹配会接受精确版本与同大版本族（如 26.4 与 26.4.1）；该模组暂未声明支持当前 MC 大版本或加载器。可展开手动覆盖选择任意版本强制使用，或更换游戏版本/加载器/移除该模组。',
             },
           );
         }
@@ -659,6 +651,7 @@ export class ProfileResolver {
       channel: req.mode === 'auto' ? channel : undefined,
     };
     if (kind === 'mod') lock.side = modSideFromModrinth(project);
+    if (forceReasons.length > 0) lock.forceReasons = forceReasons;
     if (dependencyOf) lock.dependencyOf = dependencyOf;
     return { lock, modrinthVersion: version };
   }
@@ -694,28 +687,38 @@ export class ProfileResolver {
     }
 
     let file: CfFile;
+    let forceReasons: string[] = [];
     if (req.mode === 'pinned' && req.pinnedVersionId) {
       file = await cf.getFile(mod.id, req.pinnedVersionId, { signal });
-      if (!file.gameVersions?.includes(mcVersion)) {
-        throw new LauncherError(`「${mod.name}」的所选文件 ${file.displayName} 不支持 Minecraft ${mcVersion}`, {
-          code: 'NO_MATCHING_VERSION',
-          suggestion: '请改选其它文件版本。',
-        });
+      // 手动覆盖允许任意文件：仅记录不匹配原因（启动时警告）
+      if (gameVersionMatch(file.gameVersions, mcVersion) === 'none') {
+        forceReasons.push(`所选文件未声明支持 Minecraft ${mcVersion}（声明支持：${(file.gameVersions ?? []).join('、') || '未知'}）`);
+      }
+      if (kind === 'mod' && loaderName) {
+        const cfLoader = cfLoaderName(loaderName);
+        if (cfLoader && !(file.gameVersions ?? []).some((v) => v.toLowerCase() === cfLoader.toLowerCase())) {
+          forceReasons.push(`所选文件未声明支持加载器 ${loaderName}（声明支持：${(file.gameVersions ?? []).join('、') || '未知'}）`);
+        }
       }
     } else {
-      const files = await cf.listFiles(mod.id, { gameVersion: mcVersion, modLoaderType: loaderTypeCode ?? undefined, pageSize: 50, signal });
+      // 不按 gameVersion 过滤 API 结果，改由客户端使用大版本匹配（精确优先）筛选
+      const files = await cf.listFiles(mod.id, { modLoaderType: loaderTypeCode ?? undefined, pageSize: 50, signal });
       const matching = files.filter((f) => cfFileMatches(f, mcVersion, kind === 'mod' ? loaderName : null, kind));
       const minRank = channelRank(channel);
       const allowed = matching
         .filter((f) => cfStabilityRank(f.releaseType) >= minRank)
-        .sort((a, b) => Date.parse(b.fileDate) - Date.parse(a.fileDate));
+        .sort((a, b) => {
+          const aExact = gameVersionMatch(a.gameVersions, mcVersion) === 'exact' ? 1 : 0;
+          const bExact = gameVersionMatch(b.gameVersions, mcVersion) === 'exact' ? 1 : 0;
+          return bExact - aExact || Date.parse(b.fileDate) - Date.parse(a.fileDate);
+        });
       if (allowed.length === 0) {
         if (matching.length === 0) {
           throw new LauncherError(
             `「${mod.name}」没有适用于 Minecraft ${mcVersion}${loaderName && kind === 'mod' ? ` + ${loaderName}` : ''} 的文件`,
             {
               code: 'NO_MATCHING_VERSION',
-              suggestion: '该模组暂不支持当前 MC 版本或加载器；可以更换版本/加载器，或移除该模组。',
+              suggestion: '自动匹配会接受精确版本与同大版本族（如 26.4 与 26.4.1）；该模组暂未声明支持当前 MC 大版本或加载器。可展开手动覆盖选择任意文件强制使用，或更换版本/加载器/移除该模组。',
             },
           );
         }
@@ -754,6 +757,7 @@ export class ProfileResolver {
       mode: req.mode,
       channel: req.mode === 'auto' ? channel : undefined,
     };
+    if (forceReasons.length > 0) lock.forceReasons = forceReasons;
     if (dependencyOf) lock.dependencyOf = dependencyOf;
     void displayName;
     return { lock, cfFile: file };

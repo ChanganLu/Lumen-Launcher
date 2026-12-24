@@ -244,6 +244,7 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                       {req.source === 'curseforge' ? <Badge tone="amber">CurseForge</Badge> : null}
                       {req.source === 'local' ? <Badge tone="purple">本地导入</Badge> : null}
                       {req.source === 'local' && req.local?.allowIncompatible ? <Badge tone="red">强制导入（不兼容）</Badge> : null}
+                      {lock?.forceReasons && lock.forceReasons.length > 0 ? <Badge tone="red">强制覆盖（不匹配）</Badge> : null}
                       {isMod ? <Badge tone={modSideTone(req.local?.side ?? lock?.side)}>{modSideLabel(req.local?.side ?? lock?.side)}</Badge> : null}
                     </div>
                     <div className="req-status">
@@ -272,6 +273,11 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                         导入时版本检查未通过，已由用户强制导入{req.local.reasons && req.local.reasons.length > 0 ? `：${req.local.reasons.join('；')}` : ''}。启动时若确实不匹配将由游戏/加载器报错。
                       </div>
                     ) : null}
+                    {lock?.forceReasons && lock.forceReasons.length > 0 ? (
+                      <div className="req-local-reasons" data-testid={`force-reasons-${kind}-${index}`}>
+                        手动强制覆盖的不匹配版本：{lock.forceReasons.join('；')}。启动时若确实不兼容将由游戏/加载器报错。
+                      </div>
+                    ) : null}
                   </div>
                   <div className="req-actions">
                     {req.source === 'local' ? null : (
@@ -297,7 +303,7 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                 {isOpen ? (
                   <div className="override-panel" data-testid={`override-panel-${kind}-${index}`}>
                     <div className="override-hint">
-                      自动选择：在匹配 <b>MC {profile.minecraft}</b> · <b>{loaderTypeLabel(profile.loader.type)}</b> 的版本中，取发布日期最新且满足通道要求的版本。手动覆盖会固定到指定版本，并在锁文件中记录为 pinned。
+                      自动选择：优先精确匹配 <b>MC {profile.minecraft}</b>，其次接受<b>同大版本族</b>（例如配置 26.4.1 也会匹配声明支持 26.4 的版本；资源包同理），并要求加载器 <b>{loaderTypeLabel(profile.loader.type)}</b> 匹配，取发布时间最新且满足通道要求的版本。手动覆盖允许选择<b>任意版本</b>（包括游戏版本或加载器不匹配的版本）：会固定为 pinned 并在锁文件记录为强制覆盖，启动时日志/界面给出警告，若确实不兼容由游戏/加载器报错。
                     </div>
                     {vd?.loading ? <Spinner label="获取可用版本列表…" /> : null}
                     {vd?.error ? (
@@ -346,20 +352,37 @@ export function RequirementSection({ profile, config, kind, onReload }: Requirem
                           {vd.dto.versions.length === 0 ? <div className="muted small">该项目没有可用版本。</div> : null}
                           {vd.dto.versions.map((v) => {
                             const selected = req.mode === 'pinned' && req.pinnedVersionId === v.versionId;
+                            const matchLevel = v.matchLevel ?? (v.matchesProfile ? 'exact' : 'none');
+                            const loaderOk = v.loaderMatch !== false;
                             return (
-                              <label key={v.versionId} className={`version-option ${selected ? 'selected' : ''} ${v.matchesProfile ? '' : 'disabled'}`} data-testid={`version-option-${v.versionId}`}>
+                              <label key={v.versionId} className={`version-option ${selected ? 'selected' : ''} ${v.matchesProfile ? '' : 'mismatch-option'}`} data-testid={`version-option-${v.versionId}`}>
                                 <input
                                   type="radio"
                                   name={`override-${kind}-${index}`}
                                   checked={selected}
-                                  disabled={!v.matchesProfile || busy}
+                                  disabled={busy}
                                   onChange={() => void applyOverride(index, { mode: 'pinned', versionId: v.versionId, versionNumber: v.versionNumber })}
                                 />
                                 <div className="version-info">
                                   <div className="version-line">
                                     <span className="version-number">{v.versionNumber}</span>
                                     <Badge tone={versionTypeTone(v.versionType)}>{v.versionType}</Badge>
-                                    {v.matchesProfile ? <Badge tone="green">匹配当前配置</Badge> : <Badge tone="default">不匹配</Badge>}
+                                    {matchLevel === 'exact' ? (
+                                      <Badge tone="green">精确匹配</Badge>
+                                    ) : matchLevel === 'major' ? (
+                                      <Badge tone="blue" title={`声明支持与 ${profile.minecraft} 同大版本族的版本，可自动/手动选择`}>
+                                        大版本兼容
+                                      </Badge>
+                                    ) : (
+                                      <Badge tone="amber" title="与当前 Minecraft 版本不匹配；仍可强制手动选择，启动时若不兼容由游戏/加载器报错">
+                                        游戏版本不匹配（仍可强制选择）
+                                      </Badge>
+                                    )}
+                                    {!loaderOk ? (
+                                      <Badge tone="amber" title="声明的加载器与当前配置不匹配；仍可强制手动选择，启动时若不兼容由游戏/加载器报错">
+                                        加载器不匹配（仍可强制选择）
+                                      </Badge>
+                                    ) : null}
                                   </div>
                                   <div className="version-meta">
                                     MC {v.gameVersions.slice(-4).join(', ')}

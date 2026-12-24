@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.7.1';
+const APP_VERSION = '0.8.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;

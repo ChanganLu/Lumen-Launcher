@@ -16,7 +16,7 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 17 个测试文件 / 160 个测试） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 17 个测试文件 / 163 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
@@ -100,7 +100,7 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - 运行 `pnpm test` 执行 `packages/core/test/**/*.test.ts`（vitest，~3 秒）。测试不访问外网：
   - `downloader.test.ts`：本地 `node:http` 服务模拟正常/损坏/404/500/长度不符响应，验证哈希校验、重试、镜像回退、跳过与失败建议。
   - `rules-libraries.test.ts`：Mojang rules（os/arch/version/features）、旧版/现代 natives 解析、Fabric 风格库、profile 合并、镜像 URL 映射。
-  - `versions.test.ts`：release 优先的版本匹配、通道（release/beta/alpha）、资源包不按加载器过滤、依赖选择。
+  - `versions.test.ts`：release 优先的版本匹配、通道（release/beta/alpha）、资源包不按加载器过滤、依赖选择；新增大版本族匹配（majorVersionFamily/gameVersionMatch/versionProfileMatch）、自动选择精确优先与同族回退、资源包同族规则。
   - `profile.test.ts`：锁文件校验与可读 JSON 往返、损坏文件容错、`lockMatchesProfile` 过期判断。
   - `materialize.test.ts`：复制/硬链接/符号链接（含回退）与复制↔共享切换、实验性开关门控。
   - `launch.test.ts`：参数替换、离线 UUID、Java 版本解析、26.4.1/Fabric 风格启动命令、natives 解压与路径穿越防护。
@@ -113,8 +113,8 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `profile-import-sides.test.ts`：getProfileModSides 从资源库索引元数据/文件内容/Modrinth 项目（mock fetch）解析适用侧；keepMods/excludeMods 逐模组保留与否及 excludedMods/skippedClientMods/forcedKeptMods 分类。
   - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、403 `Invalid app registration` 白名单错误映射、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
-  - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
-- 预期输出：`Test Files 17 passed (17)`，`Tests 160 passed (160)`。
+  - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏→大版本匹配与任意版本强制覆盖（forceReasons）。
+- 预期输出：`Test Files 17 passed (17)`，`Tests 163 passed (163)`。
 - 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框（等待适用侧解析、sodium 不再显示未知、点击是/否滑块后摘要变化）与新建弹窗、资源库导入按钮/重建索引/类型下拉选择“世界”后显示世界与备份区域。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
@@ -127,6 +127,7 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - **世界（路径引用与备份）**：资源库页类型下拉框含“世界”选项（选中显示 `WorldsPanel`，非对象表 kind）。`WorldStore` 在 `<libraryRoot>/worlds.json` 记录来源（profile/server + sourceId + relativePath + seed + manualSeed）；`scanWorlds` 只扫描 Profile `saves/*` 与服务端 `<level-name>`（需 `level.dat`）并记录路径与种子（`parseLevelDat` 支持 Data.Seed / Data.WorldGenSettings.seed；若 level.dat 不含种子则为 null，不视为解析失败），不哈希/不复制/不统计大小；`manualSeed` 为用户手动种子（`normalizeManualSeed` 校验 64 位有符号整数，优先于自动 seed；`setWorldManualSeed(worldId, seed|null)` / IPC `worlds.setSeed`；扫描保留手动种子；清除后恢复自动读取）；`WorldView.sourceRunning` 标记来源运行中；`createWorldBackup(worldId,{manualSeed?})` 备份时可传手动种子并写入世界记录，备份记录优先手动种子并标记 `seedManual`。`importWorldToProfile` 复制到目标 Profile `saves/<name>`（可 `targetName`），`importWorldToServer` 复制到服务端 `<level-name>`；目标存在默认 `WORLD_TARGET_EXISTS`（`overwrite` 才先删后复制，永久删除）、同位置 `WORLD_SAME_LOCATION`、来源/目标运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`）；`removeWorld` 只删记录。**世界备份**：`createWorldBackup(worldId,{allowRunning?})` 把完整世界副本复制到 `<libraryRoot>/world-backups/<id>/world` 并写入 `world-backups/index.json`（种子、体积 sizeBytes、文件数 files、来源、createdAt、forcedWhileRunning）；来源运行中默认抛 `WORLD_SOURCE_RUNNING` 并说明风险，只有显式 `allowRunning:true`（UI 风险勾选/CLI `--force-running`）才强制备份；`listWorldBackups`、`deleteWorldBackup`（仅删副本与记录，不影响原始世界）、`restoreWorldBackupToProfile/Server` 复用复制保护。备份副本属于资源库目录（随库迁移）但不属于 CAS 对象索引（不计入对象统计/引用计数/重建索引）。UI `WorldsPanel` 世界种子列（手动徽标 + “设置种子…”/`SeedDialog`）、备份弹窗（种子缺失时提示 + 可选手动种子输入；运行中风险提示+必勾选确认）、备份表格（种子/手动徽标/体积/文件数/恢复/删除）；CLI `world scan/list/remove/import-profile/import-server/backup/backups/restore/restore-server/delete-backup/set-seed`。见 PITFALLS #31、#33–#36。
 - **Forge / NeoForge**：解析会运行官方安装器（`loader-installs/client-<type>-<mc>-<ver>`，marker `.lumen-installed.json`），Forge 客户端带 URL 为空但由安装器本地生成的 `localArtifact`（`net.minecraftforge:forge:...:client`），必须从安装目录校验并 `addBuffer` 入库 CAS（PITFALLS #20）。NeoForge 官方 Maven 不可达时自动重打包安装器为 BMCLAPI 镜像（含 `+`→`%2B`）并用 `ensureObject` 预下载依赖库到 CAS 再复制到安装目录（429 退避），锁文件 URL 还原官方（PITFALLS #19）。
 - **服务端**：`ServerManager` 支持 vanilla/paper/purpur/fabric/forge/neoforge；`server.json` v2（`launch`、`loaderVersion`、`mods`/`lockedMods`）兼容旧 v1。删除必须 `{confirmed:true}`（UI 二次确认 / CLI `--yes`），只删 `servers/<id>` 不动资源库。仅 Fabric/Forge/NeoForge 可加模组（其它 `SERVER_NO_MODS`），模组下载入库后复制到 `mods/`，移除时只删此前接管的过期文件；EULA 仍只能显式确认后写入 `eula=true`（PITFALLS #23）。
+- **模组/资源包版本匹配与强制覆盖**：`majorVersionFamily` 取版本号前两段数字（26.4.1/26.4 → 26.4；1.21.11 → 1.21），`gameVersionMatch` 返回 exact/major/none；`filterVersionsForProfile`/`selectVersionForProfile` 接受精确或同大版本族版本并优先精确匹配（加载器仍需匹配，资源包不检查加载器）；自动解析时 Modrinth/CurseForge **不要**把精确版本过滤传给服务端 API（`listVersions`/`listFiles` 不带 game_versions/gameVersion 查询），统一客户端筛选。手动固定（pinned）允许任意版本（只保留项目归属与 vanilla 禁模组校验），不匹配原因（gameVersionMatch=none 或 mod 加载器未声明）写入 `LockedModFile.forceReasons`，启动日志（GameLauncher/ServerRunner）警告但不阻止启动；UI 手动覆盖单选不再禁用不匹配版本，显示精确匹配/大版本兼容/游戏版本不匹配/加载器不匹配徽标；`ProjectVersionOption` 含 `matchLevel`/`loaderMatch`。见 PITFALLS #37。
 - **所有下载必须校验哈希**（Mojang 元数据/库/资源为 SHA1，Modrinth 优先 SHA1+SHA512，Paper 为 SHA256，Purpur 仅发布 MD5；无哈希的一律拒绝并报 `MISSING_HASH`）。下载先写带随机后缀的临时文件，校验通过后原子重命名；失败按次数重试并回退到另一个下载源（官方 ↔ BMCLAPI）。
 - **错误信息必须人类可读**：`LauncherError(message, { code, suggestion })`；UI 以 toast 显示 message + “建议：suggestion”；CLI 输出 `错误：…` / `建议：…`。
 - **实验性共享存储默认关闭**（`config.json` 的 `experimentalSharedStorage=false`）。关闭时即使配置选择 `shared` 也强制走 `copy`；开启在 UI 中需两步确认并列出风险文案；关闭后实例在下一次校验/启动前自动恢复为真实副本（通过比较源/目标 inode 识别硬链接，绝不把链接误当副本）。

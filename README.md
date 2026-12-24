@@ -25,7 +25,7 @@ Other network access is limited to public, official content APIs used to downloa
 - **Profiles with readable lockfiles** (`profiles/<id>.json`): Minecraft version, loader (Vanilla / Fabric / Forge / NeoForge), mods and resource packs, JVM options, manual overrides.
 - **Content-addressed resource library** (`library/objects/<xx>/<hash>`): game client, libraries, assets, mods, resource packs and server jars are stored once by hash; usage counts are display-only and never trigger automatic deletion.
 - **Verified downloads**: SHA1/SHA256/SHA512/MD5 verification depending on the source, retries, and automatic fallback between Mojang's official servers and the BMCLAPI mirror.
-- **Mods & resource packs**: Modrinth (search, versions, required dependencies, release/beta/alpha channels) and CurseForge (requires the user's own `x-api-key`). Naming a project auto-selects the newest matching release version; the selected concrete version is shown and can be overridden manually.
+- **Mods & resource packs**: Modrinth (search, versions, required dependencies, release/beta/alpha channels) and CurseForge (requires the user's own `x-api-key`). Naming a project auto-selects the newest matching release version; matching accepts exact game versions and versions in the same major family (e.g. a mod declaring `26.4` matches a `26.4.1` profile, with exact matches preferred), while still requiring a matching loader for mods. Manual override lets the user pin **any** version (including game-version or loader mismatches, and older resource-pack versions); such forced selections are recorded in the lockfile with reasons, warned about at launch/dry-run/server start, and otherwise left for the game/loader to accept or reject.
 - **Local mod / resource pack import with compatibility check**: importing a local `.jar`/`.zip` inspects `fabric.mod.json`, `quilt.mod.json` (recognised, unsupported), `META-INF/mods.toml` / `META-INF/neoforge.mods.toml`, legacy `mcmod.info` (Minecraft and loader version ranges) or `pack.mcmeta` (pack formats, using a bundled version-to-format table). Incompatible files are rejected by default and can be **force-imported** after explicit confirmation; the launcher logs a warning at launch and lets the game/loader report real incompatibilities. The file itself is stored in the content-addressed library.
 - **Mod side annotation & importing from the library**: mods in the content-addressed library are tagged with their intended side — client-only, server-only, both, or unknown — derived from Fabric `environment`, legacy `mcmod.info` flags and Modrinth’s `client_side`/`server_side` (Forge/NeoForge `mods.toml` has no standard mod-level side flag, so local Forge/NeoForge files stay "unknown"). Side mismatches are reported as incompatibilities during local/library imports (and can be force-imported). Profiles and Fabric/Forge/NeoForge servers can import already-stored mods or resource packs directly **from the library** (without searching online or picking a local path again); a local file can also be saved to the library first from the Library page or with `lumen library import`.
 - **Microsoft account sign-in**: device-code flow, Xbox Live → XSTS → Minecraft token chain, automatic token refresh, multiple accounts. Offline accounts remain available for local testing. Access tokens are redacted from logs.
@@ -47,7 +47,7 @@ packages/core        @lumen/core — platform-independent launcher core (no Elec
   src/loaders        Fabric, Forge, NeoForge services and LoaderInstallerService (installer client/server flows)
   src/importer       local mod/resource pack inspection and bundled pack-format table
   src/modrinth, src/curseforge, src/server (Paper/Purpur/Fabric/Forge/NeoForge/Vanilla, ports, process runner, mods, delete), src/library (CAS, worlds.json path references), src/launch, src/profile
-  test               160 unit/integration tests (vitest, offline with local mock servers)
+  test               163 unit/integration tests (vitest, offline with local mock servers)
 packages/cli         @lumen/cli — command-line interface (Profile / library / Java / account / server)
 packages/desktop     @lumen/desktop — Electron + React desktop UI (Profiles / Servers / Library / Settings)
 docs/                reviewer notes, architecture/build notes, pitfalls, changelog, handoff notes
@@ -61,7 +61,7 @@ Requirements: Node.js ≥ 20, pnpm 12. (Windows is the primary tested platform; 
 ```bash
 pnpm install          # installs dependencies (see .npmrc for the Electron binary mirror)
 pnpm typecheck        # TypeScript type check
-pnpm test             # 160 unit/integration tests, no external network needed
+pnpm test             # 163 unit/integration tests, no external network needed
 pnpm build            # builds CLI and desktop app
 pnpm start            # launches the Electron desktop app
 pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu

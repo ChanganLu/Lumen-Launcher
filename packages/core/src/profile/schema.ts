@@ -113,6 +113,8 @@ export interface LockedModFile {
   local?: LocalFileInfo;
   /** 模组适用侧（Modrinth 项目元数据 / 本地导入元数据） */
   side?: ModSide;
+  /** 手动覆盖选择的不匹配版本原因（MC 大版本不匹配 / 加载器不匹配等；启动时仅警告，不阻止） */
+  forceReasons?: string[];
 }
 
 export interface LockedLibrary {

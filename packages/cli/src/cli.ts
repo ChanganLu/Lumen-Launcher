@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.7.1';
+const VERSION = '0.8.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 

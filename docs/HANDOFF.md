@@ -1,7 +1,42 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-24，版本 v0.7.1，分支 master）**
-> 新会话请先读下方“v0.7.1 交接”（level.dat 无种子调查结论、手动输入世界种子），再按需阅读 v0.7.0 / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-24，版本 v0.8.0，分支 master）**
+> 新会话请先读下方“v0.8.0 交接”（模组/资源包大版本匹配、任意版本强制手动覆盖），再按需阅读 v0.7.x / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.8.0 交接（2026-12-24：模组/资源包大版本匹配 + 任意版本强制手动覆盖）
+
+### 本轮完成内容（均已通过类型检查、163 个测试、构建与 E2E）
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 大版本匹配 | `majorVersionFamily`（取前两段数字：26.4.1↔26.4、1.21.11→1.21、1.20.1→1.20）、`gameVersionMatch`（exact/major/none）、`versionProfileMatch`（game+loader）；`filterVersionsForProfile`/`selectVersionForProfile` 接受精确或同大版本族版本且**优先精确匹配**（无精确再回退同族）；加载器仍要求匹配；资源包不检查加载器 | `core/src/modrinth/select.ts` |
+| API 查询放宽 | Modrinth 自动解析 `listVersions(project.id,{signal})` 不再传 game_versions/loaders 查询；CurseForge 自动解析与版本列表不再传 gameVersion 查询（否则 26.4 版本不会返回）；CurseForge `cfFileMatches` 改用大版本匹配、自动排序优先精确匹配；`listProjectVersions` 对两种来源返回全部版本并计算 `matchLevel`/`loaderMatch`/`matchesProfile` | `profile/resolver.ts`、`context.ts`、`modrinth/select.ts` |
+| 任意版本强制手动覆盖 | pinned Modrinth / CurseForge 不再因 MC 或加载器不匹配报错（保留项目归属校验）；不匹配原因写入 `LockedModFile.forceReasons`（同大版本族不记入；资源包不检查加载器）；`GameLauncher` 与 `ServerRunner` 启动日志输出“手动强制覆盖的不匹配版本”警告（不阻止启动）；`ProjectVersionOption` 新增 `matchLevel`/`loaderMatch`；本地导入逻辑不变 | `profile/resolver.ts`、`profile/schema.ts`、`launch/launcher.ts`、`server/serverRunner.ts`、`context.ts` |
+| 桌面端 UI | 手动覆盖版本单选框移除不匹配禁用（仅 busy 禁用），版本徽标：精确匹配 / 大版本兼容 / 游戏版本不匹配（仍可强制选择）/ 加载器不匹配（仍可强制选择）；提示文案说明大版本匹配与强制覆盖；模组/资源包与服务端模组列表显示“强制覆盖（不匹配）”徽标及原因；新增 `.version-option.mismatch-option` 样式 | `RequirementSection.tsx`、`ServersPage.tsx`、`styles.css` |
+| 测试与文档 | `versions.test.ts` +2（大版本族/匹配级别/精确优先/资源包规则）；`integration.test.ts` 步骤 15（大版本模组自动匹配、列表匹配标记、手动固定不匹配模组/资源包并生成 `forceReasons`）；版本 **0.8.0**；`CHANGELOG.md` [0.8.0]；`docs/PITFALLS.md` #37；`docs/AGENTS.md`、`docs/HANDOFF.md`、`README.md`、`docs/APP_REVIEW.md`、`archive/README.md` 更新 | `packages/core/test/*`、`docs/*`、根配置 |
+
+### 本轮验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 163 个测试全部通过**（原 160 + 新 3：versions +2、integration +1）；桌面端 `pnpm e2e` 通过（覆盖面板新版徽标、既有步骤无回归）。
+- **真实 Modrinth 验证（`.dev-data`，验证后已移除测试条目，Profile 恢复仅 Sodium）**：
+  - **GugleCarpetAddition（gca）**：`profile add-mod fabric-26-4-1 gca --source modrinth` 自动解析成功，选中 `v2.12.11+build.107`（声明支持 26.4，与 26.4.1 同大版本族）并自动解析必需依赖 `Carpet 26.4.1`；不再报“没有适用于 Minecraft 26.4.1 + fabric 的版本”。
+  - **护眼大补丸（protect-my-eyes）**：自动添加仍按预期失败并提示 `NO_MATCHING_VERSION`（最新版本仅声明到 26.3，且提示可手动覆盖强制使用）；用 `--version-id XxXHXHXa --version-number 26.3.261129` 手动固定成功，锁文件记录 `forceReasons: ["所选版本未声明支持 Minecraft 26.4.1（声明支持：26.3、26.1.2、…）"]`，`profile launch --dry-run` 输出“手动强制覆盖的不匹配版本”警告。
+
+### 已知限制与注意事项（v0.8.0）
+
+- 大版本族按前两段数字划分：`26.4 ↔ 26.4.1` 兼容，同时 `1.21.11 ↔ 1.21.1` 也同属 `1.21` 族会被自动匹配；这是“大版本匹配”的取舍，实际不兼容由加载器/游戏启动时报错，启动前日志会给出强制覆盖警告（同族匹配不产生警告）。
+- 加载器/游戏版本不匹配仅能通过手动覆盖选择；自动选择仍要求加载器匹配且为精确或同族。必需依赖继续按正常规则解析（支持大版本族），若强制版本依赖完全不可用的依赖，解析仍可能失败并给出可读错误。
+- 强制覆盖原因仅基于 Modrinth/CurseForge 声明的元数据；远端资源包不校验 `pack_format`（仅按声明的游戏版本），游戏/资源包本身仍可能不兼容。
+- 其余限制同 v0.7.x（备份为完整副本、服务端进程由启动器托管等）。**本轮未 push 到 GitHub**（仅本地提交）。
+
+### 下一步建议
+
+1. 为资源包加入基于 `pack.mcmeta`/`pack_format` 的远端兼容性提示（需下载后检查或解析 Modrinth 元数据）；对旧版本区分“同族补丁兼容”和“同大版本跨 minor”的策略可配置。
+2. 服务端模组 UI 也支持展开版本列表/手动固定任意版本（目前服务端模组按项目名自动解析，强制覆盖可在核心/CLI pinned 流程使用）。
+3. 依赖解析在用户强制版本不可用时给出更明确的“需要手动固定依赖”提示与一键选择。
+4. 延续项：服务端控制台输入/真实 Forge/NeoForge GUI 启动验证、备份压缩/保留策略等。
+
+---
 
 ## v0.7.1 交接（2026-12-24：调查 level.dat 无种子 + 手动输入世界种子）
 

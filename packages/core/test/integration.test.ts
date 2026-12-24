@@ -306,6 +306,42 @@ const betaOnlyVersion = {
   ],
   dependencies: [],
 };
+const majorOnlyVersion = {
+  id: 'majoronly-v1',
+  project_id: 'MAJORONLY',
+  name: 'Major Only 1.0',
+  version_number: '1.0-major',
+  version_type: 'release',
+  game_versions: ['1.0'],
+  loaders: ['fabric'],
+  date_published: '2026-06-01T00:00:00Z',
+  files: [{ url: 'https://cdn.modrinth.com/data/MAJORONLY/majoronly-1.0.jar', filename: 'majoronly-1.0.jar', primary: true, size: 10, hashes: { sha1: '6'.repeat(40) } }],
+  dependencies: [],
+};
+const majorOnlyOldVersion = {
+  id: 'majoronly-old',
+  project_id: 'MAJORONLY',
+  name: 'Major Only old for Forge 0.8',
+  version_number: '0.1-old',
+  version_type: 'beta',
+  game_versions: ['0.8'],
+  loaders: ['forge'],
+  date_published: '2025-01-01T00:00:00Z',
+  files: [{ url: 'https://cdn.modrinth.com/data/MAJORONLY/majoronly-old.jar', filename: 'majoronly-old.jar', primary: true, size: 10, hashes: { sha1: '7'.repeat(40) } }],
+  dependencies: [],
+};
+const resourcePackOldVersion = {
+  id: 'rpold1',
+  project_id: 'NICERP',
+  name: 'Nice RP old 0.9',
+  version_number: '0.9',
+  version_type: 'release',
+  game_versions: ['0.9'],
+  loaders: ['minecraft'],
+  date_published: '2025-01-01T00:00:00Z',
+  files: [{ url: 'https://cdn.modrinth.com/data/NICERP/nicerp-old.zip', filename: 'nicerp-old.zip', primary: true, size: 10, hashes: { sha1: '8'.repeat(40) } }],
+  dependencies: [],
+};
 const resourcePackVersion = {
   id: 'rp1',
   project_id: 'NICERP',
@@ -363,7 +399,12 @@ route('/v2/project/BETAONLY/version', [betaOnlyVersion], 'application/json');
 route('/v2/version/betaonly-v1', betaOnlyVersion, 'application/json');
 route('/v2/project/nicerp', { id: 'NICERP', slug: 'nicerp', title: 'Nice RP', description: 'A pack', project_type: 'resourcepack' }, 'application/json');
 route('/v2/project/NICERP', { id: 'NICERP', slug: 'nicerp', title: 'Nice RP', description: 'A pack', project_type: 'resourcepack' }, 'application/json');
-route('/v2/project/NICERP/version', [resourcePackVersion], 'application/json');
+route('/v2/project/NICERP/version', [resourcePackVersion, resourcePackOldVersion], 'application/json');
+route('/v2/version/rpold1', resourcePackOldVersion, 'application/json');
+route('/v2/project/majoronly', { id: 'MAJORONLY', slug: 'majoronly', title: 'Major Only', description: 'Declares only major game version 1.0', project_type: 'mod' }, 'application/json');
+route('/v2/project/MAJORONLY', { id: 'MAJORONLY', slug: 'majoronly', title: 'Major Only', description: 'Declares only major game version 1.0', project_type: 'mod' }, 'application/json');
+route('/v2/project/MAJORONLY/version', [majorOnlyVersion, majorOnlyOldVersion], 'application/json');
+route('/v2/version/majoronly-old', majorOnlyOldVersion, 'application/json');
 route('/data/AANobbMI/sodium-1.0.0.jar', sodiumReleaseJar);
 route('/data/AANobbMI/sodium-1.1.0-beta.jar', sodiumBetaJar);
 route('/data/P7dR8mSH/fabric-api-0.1.0.jar', fabricApiJar);
@@ -878,5 +919,56 @@ describe('端到端：解析 → 安装 → 校验修复 → 共享存储 → �
     expect(offline.command[offline.command.indexOf('--username') + 1]).toBe('Player');
     expect(offline.command[offline.command.indexOf('--accessToken') + 1]).toBe('0');
     await ctx.updateConfig({ account: { type: 'microsoft' } });
+  });
+
+  it('15. 大版本匹配与手动强制覆盖：26.4 族兼容、资源包/模组任意版本可强制覆盖并记录 forceReasons', async () => {
+    // 模组只声明大版本族 1.0（目标 1.0-test）→ 自动匹配成功且不产生 forceReasons
+    const major = await ctx.createProfile({
+      name: 'Major Match',
+      id: 'major-match',
+      minecraft: '1.0-test',
+      loaderType: 'fabric',
+      mods: [{ source: 'modrinth', project: 'majoronly', mode: 'auto', channel: 'release' }],
+    });
+    expect(major.locked!.mods).toHaveLength(1);
+    expect(major.locked!.mods[0]).toMatchObject({ project: 'majoronly', versionId: 'majoronly-v1', mode: 'auto' });
+    expect(major.locked!.mods[0]!.forceReasons).toBeUndefined();
+
+    // 版本列表：大版本族匹配标记为 major；不匹配版本标记 none/loaderMatch=false 但仍返回供强制选择
+    const dto = await ctx.listProjectVersions({ source: 'modrinth', project: 'majoronly', mcVersion: '1.0-test', loader: 'fabric' });
+    expect(dto.versions.map((v) => [v.versionId, v.matchesProfile, v.matchLevel, v.loaderMatch])).toEqual([
+      ['majoronly-v1', true, 'major', true],
+      ['majoronly-old', false, 'none', false],
+    ]);
+
+    // 手动强制覆盖任意版本：模组（MC 与加载器都不匹配）仍成功解析，锁文件记录 forceReasons
+    const forcedProfile = await ctx.setRequirementOverride('major-match', 'mod', 0, {
+      mode: 'pinned',
+      versionId: 'majoronly-old',
+      versionNumber: '0.1-old',
+    });
+    const forcedMod = forcedProfile.locked!.mods.find((m) => m.versionId === 'majoronly-old')!;
+    expect(forcedMod.forceReasons && forcedMod.forceReasons.length).toBe(2);
+    expect(forcedMod.forceReasons!.join('；')).toContain('Minecraft 1.0-test');
+    expect(forcedMod.forceReasons!.join('；')).toContain('fabric');
+
+    // 资源包：NICERP 有精确版本与旧版本；自动仍选精确版本，手动可强制选择不匹配的旧版本包
+    const rpDto = await ctx.listProjectVersions({ source: 'modrinth', project: 'nicerp', mcVersion: '1.0-test', kind: 'resourcepack' });
+    expect(rpDto.versions.find((v) => v.versionId === 'rp1')).toMatchObject({ matchesProfile: true, matchLevel: 'exact', loaderMatch: true });
+    expect(rpDto.versions.find((v) => v.versionId === 'rpold1')).toMatchObject({ matchesProfile: false, matchLevel: 'none', loaderMatch: true });
+
+    const rpProfile = await ctx.createProfile({
+      name: 'RP Force',
+      id: 'rp-force',
+      minecraft: '1.0-test',
+      loaderType: 'fabric',
+      resourcepacks: [{ source: 'modrinth', project: 'nicerp', mode: 'auto', channel: 'release' }],
+    });
+    expect(rpProfile.locked!.resourcepacks[0]!.versionId).toBe('rp1');
+    const forcedRpProfile = await ctx.setRequirementOverride('rp-force', 'resourcepack', 0, { mode: 'pinned', versionId: 'rpold1', versionNumber: '0.9' });
+    const forcedRp = forcedRpProfile.locked!.resourcepacks[0]!;
+    expect(forcedRp).toMatchObject({ versionId: 'rpold1', versionNumber: '0.9', mode: 'pinned' });
+    expect(forcedRp.forceReasons && forcedRp.forceReasons.length).toBe(1);
+    expect(forcedRp.forceReasons!.join('；')).toContain('Minecraft 1.0-test');
   });
 });
