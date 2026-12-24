@@ -33,6 +33,7 @@ import {
   WorldBackupStore,
   WorldStore,
   generateWorldBackupId,
+  normalizeManualSeed,
   sanitizeWorldFolderName,
   worldDirHasLevelDat,
   worldRecordId,
@@ -175,6 +176,8 @@ export interface WorldScanResult {
 export interface WorldBackupOptions {
   /** 来源正在运行时仍强制备份（UI/CLI 必须先向用户说明风险并得到确认） */
   allowRunning?: boolean;
+  /** 手动输入的种子（level.dat 未包含种子/解析失败时；会校验并保存为世界记录的手动种子，用于本次备份） */
+  manualSeed?: string;
   signal?: AbortSignal;
   jobId?: string;
   onProgress?: (progress: JobProgress) => void;
@@ -265,7 +268,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.7.0';
+    this.launcherVersion = options.launcherVersion ?? '0.7.1';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -409,7 +412,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.1'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -419,7 +422,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.1'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1546,7 +1549,8 @@ export class LauncherContext {
     }
     const available = resolvedPath ? await worldDirHasLevelDat(resolvedPath) : false;
     const sourceRunning = record.sourceKind === 'profile' ? this.gameLauncher.isRunning(record.sourceId) : this.serverRunner.isRunning(record.sourceId);
-    const seed = record.seed !== undefined ? record.seed : available && resolvedPath ? (await readLevelDatInfo(resolvedPath)).seed : null;
+    const autoSeed = record.seed !== undefined ? record.seed : available && resolvedPath ? (await readLevelDatInfo(resolvedPath)).seed : null;
+    const seed = record.manualSeed !== undefined ? record.manualSeed : autoSeed;
     return { ...record, resolvedPath, sourceAvailable, available, sourceLabel: label, sourceRunning, seed };
   }
 
@@ -1646,6 +1650,17 @@ export class LauncherContext {
       throw new LauncherError(`资源库中没有找到世界记录：${id}`, { code: 'WORLD_NOT_FOUND', suggestion: '请刷新世界列表。' });
     }
     return { removed };
+  }
+
+  /** 手动设置世界种子（level.dat 未包含种子/解析失败时使用）；传 null 或空字符串清除手动种子，恢复自动读取 */
+  async setWorldManualSeed(worldId: string, seed: string | null): Promise<WorldView> {
+    const record = await this.findWorldRecord(worldId);
+    const normalized = seed === null || seed.trim() === '' ? null : normalizeManualSeed(seed);
+    const updated = await this.worldStore.setManualSeed(record.id, normalized);
+    if (!updated) {
+      throw new LauncherError(`资源库中没有找到世界记录：${worldId}`, { code: 'WORLD_NOT_FOUND', suggestion: '请刷新世界列表。' });
+    }
+    return this.resolveWorldView(updated);
   }
 
   private assertWorldSourceIdle(record: WorldRecord): void {
@@ -1827,7 +1842,12 @@ export class LauncherContext {
    * 备份记录标注种子（读取 level.dat）、体积、文件数、创建时间、来源与是否强制备份运行中的世界。
    */
   async createWorldBackup(worldId: string, options?: WorldBackupOptions): Promise<WorldBackupView> {
-    const record = await this.findWorldRecord(worldId);
+    let record = await this.findWorldRecord(worldId);
+    if (options?.manualSeed !== undefined && options.manualSeed.trim() !== '') {
+      const normalized = normalizeManualSeed(options.manualSeed);
+      const updated = await this.worldStore.setManualSeed(record.id, normalized);
+      if (updated) record = updated;
+    }
     const view = await this.resolveWorldView(record);
     if (!view.available || !view.resolvedPath) {
       throw new LauncherError(`世界「${record.name}」的来源不可用或缺少 level.dat`, {
@@ -1879,6 +1899,7 @@ export class LauncherContext {
     }
     const levelInfo = await readLevelDatInfo(backupWorldDir);
     const createdAt = new Date().toISOString();
+    const manualSeed = record.manualSeed;
     const backup: WorldBackupRecord = {
       formatVersion: 1,
       id,
@@ -1890,7 +1911,8 @@ export class LauncherContext {
       sourcePath: view.resolvedPath,
       backupSubPath: 'world',
       createdAt,
-      seed: levelInfo.seed,
+      seed: manualSeed ?? levelInfo.seed,
+      ...(manualSeed !== undefined ? { seedManual: true } : {}),
       sizeBytes: copied.bytes,
       files: copied.files,
       ...(record.mcVersion ? { mcVersion: record.mcVersion } : {}),
@@ -1901,7 +1923,7 @@ export class LauncherContext {
     options?.onProgress?.({
       jobId: options.jobId,
       phase: 'done',
-      label: `已备份世界「${record.name}」到资源库：${id}（${(copied.bytes / 1048576).toFixed(1)} MB，${copied.files} 个文件，种子 ${levelInfo.seed ?? '未知'}${running ? '，强制备份运行中的世界' : ''}）`,
+      label: `已备份世界「${record.name}」到资源库：${id}（${(copied.bytes / 1048576).toFixed(1)} MB，${copied.files} 个文件，种子 ${manualSeed ?? levelInfo.seed ?? '未知'}${manualSeed !== undefined ? '（手动）' : ''}${running ? '，强制备份运行中的世界' : ''}）`,
       done: 1,
       total: 1,
       bytesDone: copied.bytes,

@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -101,8 +101,12 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   world import-server <世界ID> <serverId> [--overwrite]
   world remove <世界ID>
       世界由资源库管理但只记录路径引用（不复制世界文件）；导入时由目标配置/服务端发起复制，--overwrite 会先删除已存在的目标世界
-  world backup <世界ID> [--force-running]
-      把世界复制备份到资源库（world-backups/），记录种子、体积、文件数等；来源正在运行时默认拒绝，--force-running 确认风险后强制备份
+  world backup <世界ID> [--force-running] [--seed <种子>]
+      把世界复制备份到资源库（world-backups/），记录种子、体积、文件数等；来源正在运行时默认拒绝，--force-running 确认风险后强制备份；
+      --seed 可手动指定种子（level.dat 未包含种子/解析失败时，同时保存为该世界记录的手动种子）
+  world set-seed <世界ID> <种子>
+  world set-seed <世界ID> --clear
+      手动设置/清除世界记录的手动种子（level.dat 不含种子或解析失败时使用；手动种子优先于自动读取，清除后恢复自动读取）
   world backups
       列出资源库中的世界备份（备份 ID、种子、体积、文件数、创建时间、来源）
   world restore <备份ID> <profileId> [--name <目标文件夹名>] [--overwrite]
@@ -1196,7 +1200,7 @@ function printWorldList(worlds: Awaited<ReturnType<LauncherContext['listWorlds']
   for (const w of worlds) {
     const kind = w.sourceKind === 'profile' ? '配置' : '服务端';
     const status = w.available ? '' : ' [不可用/缺少 level.dat]';
-    console.log(`  ${w.id}  ${w.name} · ${kind} ${w.sourceLabel} · MC ${w.mcVersion ?? '—'} · 种子 ${w.seed ?? '未知'}${w.sourceRunning ? ' · 来源运行中' : ''}${status}`);
+    console.log(`  ${w.id}  ${w.name} · ${kind} ${w.sourceLabel} · MC ${w.mcVersion ?? '—'} · 种子 ${w.seed ?? '未知'}${w.manualSeed !== undefined ? '（手动）' : ''}${w.sourceRunning ? ' · 来源运行中' : ''}${status}`);
     console.log(`      路径：${w.resolvedPath ?? w.lastPath ?? '（来源已不存在）'}`);
   }
 }
@@ -1264,16 +1268,18 @@ async function cmdWorld(ctx: LauncherContext, argv: string[]): Promise<void> {
   if (sub === 'backup') {
     const args = parseArgs(rest, { booleans: ['force-running'] });
     const worldId = args.positional[0];
-    if (!worldId) throw new CliError('用法：world backup <世界ID> [--force-running]');
+    if (!worldId) throw new CliError('用法：world backup <世界ID> [--force-running] [--seed <种子>]');
     const allowRunning = bool(args, 'force-running');
+    const manualSeed = str(args, 'seed');
     try {
       const backup = await ctx.createWorldBackup(worldId, {
         allowRunning,
+        manualSeed,
         onProgress: (p) => printer.update(p),
       });
       printer.finish();
       console.log(`已备份世界「${backup.name}」到资源库：${backup.id}`);
-      console.log(`  种子：${backup.seed ?? '未知（无法读取 level.dat 种子）'}`);
+      console.log(`  种子：${backup.seed ?? '未知（无法读取 level.dat 种子）'}${backup.seedManual ? '（手动输入）' : ''}`);
       console.log(`  体积：${(backup.sizeBytes / 1048576).toFixed(2)} MB · 文件 ${backup.files} 个`);
       console.log(`  来源：${backup.sourceKind === 'profile' ? '配置' : '服务端'} ${backup.sourceId}${backup.mcVersion ? ` · MC ${backup.mcVersion}` : ''}${backup.loaderType ? ` · ${backup.loaderType}` : ''}`);
       console.log(`  备份位置：${backup.backupPath}`);
@@ -1294,7 +1300,7 @@ async function cmdWorld(ctx: LauncherContext, argv: string[]): Promise<void> {
     console.log(`资源库世界备份（${backups.length} 个，共 ${(total / 1048576).toFixed(1)} MB）：`);
     for (const b of backups) {
       const src = b.sourceKind === 'profile' ? `配置 ${b.sourceId}` : `服务端 ${b.sourceId}`;
-      console.log(`  ${b.id}  ${b.name} · 种子 ${b.seed ?? '未知'} · ${(b.sizeBytes / 1048576).toFixed(2)} MB / ${b.files} 个文件 · 创建于 ${b.createdAt} · 来源 ${src}${b.forcedWhileRunning ? '（运行中强制备份）' : ''}${b.available ? '' : ' [备份文件缺失]'}`);
+      console.log(`  ${b.id}  ${b.name} · 种子 ${b.seed ?? '未知'}${b.seedManual ? '（手动）' : ''} · ${(b.sizeBytes / 1048576).toFixed(2)} MB / ${b.files} 个文件 · 创建于 ${b.createdAt} · 来源 ${src}${b.forcedWhileRunning ? '（运行中强制备份）' : ''}${b.available ? '' : ' [备份文件缺失]'}`);
       console.log(`      路径：${b.backupPath}`);
     }
     return;
@@ -1333,6 +1339,21 @@ async function cmdWorld(ctx: LauncherContext, argv: string[]): Promise<void> {
     } catch (error) {
       printer.finish();
       throw error;
+    }
+    return;
+  }
+  if (sub === 'set-seed') {
+    const args = parseArgs(rest, { booleans: ['clear'] });
+    const worldId = args.positional[0];
+    if (!worldId) throw new CliError('用法：world set-seed <世界ID> <种子> | world set-seed <世界ID> --clear');
+    const clear = bool(args, 'clear');
+    const seedArg = args.positional[1];
+    if (!clear && seedArg === undefined) throw new CliError('用法：world set-seed <世界ID> <种子> | world set-seed <世界ID> --clear');
+    const view = await ctx.setWorldManualSeed(worldId, clear ? null : seedArg ?? null);
+    if (clear) {
+      console.log(`已清除世界「${view.name}」的手动种子，当前生效种子：${view.seed ?? '未知'}`);
+    } else {
+      console.log(`已为世界「${view.name}」设置手动种子：${view.seed}（手动种子优先于 level.dat 自动读取；备份与列表将使用该种子）`);
     }
     return;
   }

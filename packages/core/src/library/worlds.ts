@@ -24,8 +24,10 @@ export interface WorldRecord {
   folderName: string;
   mcVersion?: string;
   loaderType?: string;
-  /** 从 level.dat 读取的世界种子（字符串形式，支持 64 位整数；无法读取时为 null/undefined） */
+  /** 从 level.dat 读取的世界种子（字符串形式，支持 64 位整数；无法读取时为 null） */
   seed?: string | null;
+  /** 用户手动输入的种子（优先于自动读取的 seed；64 位整数字符串） */
+  manualSeed?: string;
   scannedAt: string;
   /** 最近一次扫描/解析时的绝对路径（仅用于展示与排查；导入时按来源动态解析） */
   lastPath?: string;
@@ -45,7 +47,7 @@ export interface WorldView extends WorldRecord {
   sourceLabel: string;
   /** 来源配置的游戏或来源服务端当前是否正在运行 */
   sourceRunning: boolean;
-  /** 从 level.dat 解析的种子（record.seed 缺失时即时读取） */
+  /** 生效的种子：manualSeed 优先，否则为自动读取的 level.dat 种子（record.seed 缺失时即时读取） */
   seed?: string | null;
 }
 
@@ -98,6 +100,41 @@ export async function worldDirHasLevelDat(dir: string): Promise<boolean> {
   }
 }
 
+/** 规范化并校验用户手动输入的种子（Minecraft 世界种子为 64 位有符号整数；也允许带 + 号） */
+export function normalizeManualSeed(input: string): string {
+  const trimmed = (input ?? '').trim();
+  if (!trimmed) {
+    throw new LauncherError('种子不能为空', {
+      code: 'WORLD_SEED_INVALID',
+      suggestion: '请输入世界种子（64 位整数，可带负号，例如 -648181671033107903）；若想恢复自动读取请使用“清除手动种子”。',
+    });
+  }
+  if (!/^[+-]?\d{1,20}$/.test(trimmed)) {
+    throw new LauncherError(`种子格式无效：「${trimmed}」`, {
+      code: 'WORLD_SEED_INVALID',
+      suggestion: '世界种子应为 64 位整数（可带负号，例如 -648181671033107903）。文本种子请先在游戏中或在线工具中转换为数字种子。',
+    });
+  }
+  let value: bigint;
+  try {
+    value = BigInt(trimmed);
+  } catch {
+    throw new LauncherError(`种子格式无效：「${trimmed}」`, {
+      code: 'WORLD_SEED_INVALID',
+      suggestion: '世界种子应为 64 位整数（可带负号）。',
+    });
+  }
+  const min = -(2n ** 63n);
+  const max = 2n ** 63n - 1n;
+  if (value < min || value > max) {
+    throw new LauncherError(`种子超出 64 位有符号整数范围：「${trimmed}」`, {
+      code: 'WORLD_SEED_INVALID',
+      suggestion: '请输入 -9223372036854775808 到 9223372036854775807 之间的整数种子。',
+    });
+  }
+  return value.toString();
+}
+
 /** 世界引用存储：<libraryRoot>/worlds.json（随资源库目录移动，不保存世界文件本体） */
 export class WorldStore {
   constructor(private readonly libraryRoot: () => string) {}
@@ -144,6 +181,20 @@ export class WorldStore {
     return { added, updated };
   }
 
+  /** 设置/清除（传 null）世界记录的手动种子；返回更新后的记录 */
+  async setManualSeed(id: string, manualSeed: string | null): Promise<WorldRecord | null> {
+    const index = await this.load();
+    const found = index.worlds.find((w) => w.id === id);
+    if (!found) return null;
+    if (manualSeed === null) {
+      delete found.manualSeed;
+    } else {
+      found.manualSeed = manualSeed;
+    }
+    await this.save(index);
+    return found;
+  }
+
   async remove(id: string): Promise<WorldRecord | null> {
     const index = await this.load();
     const found = index.worlds.find((w) => w.id === id) ?? null;
@@ -169,8 +220,10 @@ export interface WorldBackupRecord {
   /** 备份目录中的相对子路径（固定为 world） */
   backupSubPath: string;
   createdAt: string;
-  /** 从 level.dat 读取的世界种子（字符串形式；读取失败为 null） */
+  /** 世界种子（字符串形式；优先级：来源世界手动种子 → 备份 level.dat 读取；无法读取为 null） */
   seed?: string | null;
+  /** 该种子是否来自用户手动输入（而非从 level.dat 读取） */
+  seedManual?: boolean;
   /** 备份体积（字节，由复制过程累计）与文件数 */
   sizeBytes: number;
   files: number;

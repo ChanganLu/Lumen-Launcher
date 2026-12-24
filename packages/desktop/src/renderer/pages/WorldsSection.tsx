@@ -19,6 +19,7 @@ export function WorldsPanel({ progressMap, query }: { progressMap: Record<string
   const [scanning, setScanning] = useState(false);
   const [importDialog, setImportDialog] = useState<{ source: ImportSource; targetKind: 'profile' | 'server' } | null>(null);
   const [backupTarget, setBackupTarget] = useState<WorldView | null>(null);
+  const [seedTarget, setSeedTarget] = useState<WorldView | null>(null);
   const [deleteBackupTarget, setDeleteBackupTarget] = useState<WorldBackupView | null>(null);
   const [deletingBackup, setDeletingBackup] = useState(false);
 
@@ -167,9 +168,24 @@ export function WorldsPanel({ progressMap, query }: { progressMap: Record<string
                   </td>
                   <td>{world.available ? <Badge tone="green">可用</Badge> : <Badge tone="amber" title="来源不存在或目录内缺少 level.dat">不可用</Badge>}</td>
                   <td>
-                    <span className="mono small world-seed" title="从 level.dat 读取的世界种子">
-                      {world.seed ?? '未知'}
-                    </span>
+                    <div className="inline-row">
+                      <span className="mono small world-seed" title="生效的世界种子（手动种子优先于 level.dat 自动读取）">
+                        {world.seed ?? '未知'}
+                      </span>
+                      {world.manualSeed !== undefined ? (
+                        <Badge tone="blue" title="用户手动输入的种子">
+                          手动
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <button
+                      className="btn btn-small"
+                      onClick={() => setSeedTarget(world)}
+                      data-testid={`world-set-seed-${world.id}`}
+                      title="level.dat 未包含种子或解析失败时，可手动输入世界种子（手动种子优先于自动读取）"
+                    >
+                      {world.seed === null || world.seed === undefined || world.seed === '' ? '手动设置种子…' : '设置种子…'}
+                    </button>
                   </td>
                   <td>
                     <div className="mono small world-path" title={world.resolvedPath ?? world.lastPath ?? ''}>
@@ -265,9 +281,16 @@ export function WorldsPanel({ progressMap, query }: { progressMap: Record<string
                       ) : null}
                     </td>
                     <td>
-                      <span className="mono small world-seed" title="备份中的 level.dat 种子">
-                        {backup.seed ?? '未知'}
-                      </span>
+                      <div className="inline-row">
+                        <span className="mono small world-seed" title="备份记录的世界种子（手动种子优先于 level.dat 读取）">
+                          {backup.seed ?? '未知'}
+                        </span>
+                        {backup.seedManual ? (
+                          <Badge tone="blue" title="种子来自用户手动输入">
+                            手动
+                          </Badge>
+                        ) : null}
+                      </div>
                     </td>
                     <td>
                       {formatBytes(backup.sizeBytes)}
@@ -320,6 +343,22 @@ export function WorldsPanel({ progressMap, query }: { progressMap: Record<string
               `已备份世界「${backup.name}」到资源库（种子 ${backup.seed ?? '未知'}，体积 ${formatBytes(backup.sizeBytes)}，${backup.files} 个文件${backup.forcedWhileRunning ? '，运行中强制备份' : ''}）`,
             );
             await reloadBackups();
+            await reloadWorlds();
+          }}
+        />
+      ) : null}
+
+      {seedTarget ? (
+        <SeedDialog
+          world={seedTarget}
+          onClose={() => setSeedTarget(null)}
+          onDone={async (view, cleared) => {
+            setSeedTarget(null);
+            toast.success(
+              cleared
+                ? `已清除世界「${view.name}」的手动种子，当前生效种子：${view.seed ?? '未知'}`
+                : `已为世界「${view.name}」设置手动种子：${view.seed}`,
+            );
             await reloadWorlds();
           }}
         />
@@ -378,9 +417,11 @@ function WorldBackupDialog({
   const toast = useToast();
   const [runningWarning, setRunningWarning] = useState(world.sourceRunning);
   const [forceChecked, setForceChecked] = useState(false);
+  const [manualSeed, setManualSeed] = useState(world.manualSeed ?? '');
   const [busy, setBusy] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
   const progress = jobId ? progressMap[jobId] : null;
+  const seedMissing = world.seed === null || world.seed === undefined || world.seed === '';
 
   const submit = async () => {
     if (runningWarning && !forceChecked) return;
@@ -391,6 +432,7 @@ function WorldBackupDialog({
       const backup = await call<WorldBackupView>('worlds.backup', {
         worldId: world.id,
         allowRunning: runningWarning && forceChecked,
+        ...(manualSeed.trim() ? { manualSeed: manualSeed.trim() } : {}),
         jobId: id,
       });
       await onDone(backup);
@@ -433,7 +475,12 @@ function WorldBackupDialog({
             {world.mcVersion ? ` · MC ${world.mcVersion}` : ''}
           </div>
           <div>
-            <span className="kv-label">世界种子</span> <span className="mono">{world.seed ?? '未知（无法读取 level.dat）'}</span>
+            <span className="kv-label">世界种子</span>{' '}
+            <span className="mono">
+              {seedMissing
+                ? manualSeed.trim() || '未知（无法读取 level.dat）'
+                : `${world.seed}${world.manualSeed !== undefined ? '（手动）' : ''}`}
+            </span>
           </div>
           <div>
             <span className="kv-label">世界目录</span> <span className="mono small">{world.resolvedPath ?? world.lastPath ?? '（不可用）'}</span>
@@ -442,6 +489,25 @@ function WorldBackupDialog({
             <span className="kv-label">备份位置</span> 资源库 <span className="mono">world-backups/&lt;备份ID&gt;/world</span>（实际复制副本，体积与种子在完成时统计）
           </div>
         </div>
+        {seedMissing ? (
+          <>
+            <div className="banner banner-warn" data-testid="world-backup-seed-missing">
+              无法从 level.dat 读取世界种子（该文件可能未包含 Seed / WorldGenSettings.seed 字段，或解析失败）。可以手动输入世界种子后再备份（会同时保存为该世界记录的手动种子）；留空则备份的种子标记为“未知”。
+            </div>
+            <label className="field">
+              <span className="field-label">手动输入世界种子（可选）</span>
+              <input
+                className="input"
+                value={manualSeed}
+                onChange={(e) => setManualSeed(e.target.value)}
+                placeholder="例如 -648181671033107903"
+                disabled={busy}
+                data-testid="world-backup-manual-seed"
+              />
+              <span className="field-hint">种子为 64 位整数（可带负号）；填写后将优先于 level.dat 自动读取，并用于本次备份的种子标注。</span>
+            </label>
+          </>
+        ) : null}
         {runningWarning ? (
           <>
             <div className="banner banner-warn" data-testid="world-backup-running-warning">
@@ -465,6 +531,95 @@ function WorldBackupDialog({
           <div className="muted small">将把整个世界文件夹复制到资源库，完成后会记录世界种子、体积、文件数与创建时间；备份可在“世界备份”列表中恢复到任意配置或服务端。</div>
         )}
         {progress ? <ProgressBar progress={progress} /> : null}
+      </div>
+    </Modal>
+  );
+}
+
+function SeedDialog({
+  world,
+  onClose,
+  onDone,
+}: {
+  world: WorldView;
+  onClose: () => void;
+  onDone: (view: WorldView, cleared: boolean) => Promise<void>;
+}) {
+  const toast = useToast();
+  const [value, setValue] = useState(world.manualSeed ?? (world.seed ?? ''));
+  const [busy, setBusy] = useState(false);
+  const autoMissing = world.seed === null || world.seed === undefined || world.seed === '';
+
+  const save = async (seed: string | null) => {
+    if (seed !== null && !seed.trim()) {
+      toast.error(new Error('请输入世界种子（64 位整数，可带负号）'), '保存种子失败');
+      return;
+    }
+    setBusy(true);
+    try {
+      const view = await call<WorldView>('worlds.setSeed', { id: world.id, seed: seed === null ? null : seed.trim() });
+      await onDone(view, seed === null);
+    } catch (error) {
+      toast.error(error, '保存手动种子失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`设置世界种子：${world.name}`}
+      width={560}
+      onClose={busy ? () => undefined : onClose}
+      footer={
+        <>
+          {world.manualSeed !== undefined ? (
+            <button className="btn" onClick={() => void save(null)} disabled={busy} data-testid="seed-clear-btn" title="清除手动种子，恢复从 level.dat 自动读取">
+              清除手动种子
+            </button>
+          ) : null}
+          <button className="btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button className="btn btn-primary" onClick={() => void save(value)} disabled={busy} data-testid="seed-save-btn">
+            {busy ? '保存中…' : '保存种子'}
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid">
+        <div className="import-meta">
+          <div>
+            <span className="kv-label">来源</span> {world.sourceLabel} · MC {world.mcVersion ?? '—'}
+          </div>
+          <div>
+            <span className="kv-label">当前生效种子</span> <span className="mono">{world.seed ?? '未知'}</span>
+            {world.manualSeed !== undefined ? '（手动）' : ''}
+          </div>
+        </div>
+        {autoMissing ? (
+          <div className="banner banner-warn">
+            无法从 level.dat 读取世界种子（该文件可能未包含 Seed / WorldGenSettings.seed 字段，或解析失败）。你可以在下方手动输入世界种子（64 位整数，可带负号）；手动种子会显示在列表与备份记录中，并优先于 level.dat 自动读取。
+          </div>
+        ) : (
+          <div className="muted small">手动输入的世界种子将优先于从 level.dat 自动读取的种子（用于列表显示与备份标注）；可随时点击“清除手动种子”恢复自动读取。</div>
+        )}
+        <label className="field">
+          <span className="field-label">世界种子（64 位整数，可带负号）</span>
+          <input
+            className="input"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            placeholder="例如 -648181671033107903"
+            disabled={busy}
+            autoFocus
+            data-testid="seed-input"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void save(value);
+            }}
+          />
+          <span className="field-hint">仅接受 64 位有符号整数（-9223372036854775808 到 9223372036854775807）；文本种子请先转换为数字种子。</span>
+        </label>
       </div>
     </Modal>
   );

@@ -234,3 +234,12 @@
 - **存储**：`WorldBackupStore` 把副本放 `<libraryRoot>/world-backups/<id>/world/`，索引在 `<libraryRoot>/world-backups/index.json`（`WorldBackupRecord[]`，按 createdAt 倒序）。不复用 CAS `objects/`：备份是大体积完整未压缩副本，不进 `library/index.json`（因此不参与引用计数、对象统计与 `rebuildIndex` 的清理/校验）；但放在 library 根下使其随资源库目录迁移一起复制（`switchLibraryDir({migrate:true})` 的 `copyDirectory` 会包含 `world-backups/`）。备份 ID 用时间戳+随机后缀 `wb_<UTC时间>_<hex>`，若目录已存在则重新生成。
 - **运行中保护**：`resolveWorldView` 计算 `sourceRunning`（profile 来源看 `gameLauncher.isRunning`，server 来源看 `serverRunner.isRunning`）。`createWorldBackup` 默认在运行中抛 `WORLD_SOURCE_RUNNING`（message + suggestion 说明可能不完整/损坏），**只有显式 `allowRunning:true` 才继续并在记录标记 `forcedWhileRunning`**；UI 在 `sourceRunning` 时展示风险横幅+必选勾选框，后端若返回该错误也切换为确认态；CLI 需 `--force-running`。注意外部启动的游戏/服务端无法感知，只覆盖启动器托管进程。
 - **元数据**：体积/文件数来自 `copyDirectory` 返回的 `bytes/files`（不用额外遍历目录）；种子在复制完成后从备份副本的 `level.dat` 读取；失败清理半成品备份目录。恢复/导入复用 `copyWorldFolder`（同位置/目标存在默认拒绝/`overwrite` 才删除/目标运行中拒绝/进度）；删除备份仅 `rm` 备份目录并移除索引记录，原始世界不受影响。
+## 36. 世界种子显示“未知”：先确认 level.dat 是否真的含种子字段，再支持手动种子
+
+- **现象**：世界扫描与备份弹窗提示“无法读取 level.dat 种子”，但文件存在且非空。
+- **调查**：检查用户提供的 `level.dat`：476 字节 gzip 压缩 NBT，解压 611 字节；`Data` 复合标签包含 `difficulty_settings`、`hardcore`、`spawn`、`Player` 相关字段、`DataPacks`、`LevelName`、`Version{Id,Name,Series,Snapshot}` 等，但**全文没有 `Seed` / `WorldGenSettings` 字段，也没有任何大小写含 `seed` 的键**。说明不是 gzip/NBT 解析失败，而是该 `level.dat` 本身未保存种子（精简/被剥离的世界数据）；`parseLevelDat` 正确返回 `seed: null`。验证时不要在仓库/文档/日志中记录该文件内的 `singleplayer_uuid` 等个人标识，也不要提交用户的世界文件作为测试夹具；测试用自造的最小 NBT 复现即可。
+- **手动种子实现约定**：
+  - `WorldRecord.manualSeed?: string` 优先于自动读取的 `seed`；`WorldView.seed` 返回生效种子；`scanWorlds` 通过 `WorldStore.upsert` 的合并（`{...existing, ...record}`）自然保留 `manualSeed`（扫描记录不含该键），不要在新记录构造时写入 `manualSeed: undefined` 把旧值覆盖掉。
+  - `normalizeManualSeed`: 仅接受 64 位有符号整数（`^[+-]?\d{1,20}$` + `BigInt` 范围 `-2^63..2^63-1`），规范化返回 `BigInt.toString()`；拒绝空/文本/小数/越界并抛 `WORLD_SEED_INVALID`。文本种子不在此转换。
+  - `WorldStore.setManualSeed(id, null)` 要 `delete record.manualSeed` 而不是设为 undefined（JSON 持久化更干净）；`createWorldBackup` 若带 `manualSeed` 选项，先校验并保存到世界记录，再备份；备份记录的 `seed` 优先手动种子并设 `seedManual: true`，否则读取备份副本 `level.dat`。`WorldBackupOptions.manualSeed` 仅空白不触发校验/保存。
+  - UI：世界种子列显示手动徽标与“设置种子…”按钮（种子未知时按钮文案“手动设置种子…”），设置弹窗支持清除手动种子；备份弹窗在种子缺失时提供可选的手动种子输入并在备份请求中携带，非法种子由后端返回可读错误；备份表格对手动种子显示“手动”徽标。

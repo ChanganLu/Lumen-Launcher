@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.7.0';
+const APP_VERSION = '0.7.1';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -542,6 +542,10 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         jobId,
         onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
       });
+    }
+    case 'worlds.setSeed': {
+      const seed = typeof params.seed === 'string' ? params.seed : null;
+      return context.setWorldManualSeed(asString(params.id, 'id'), seed);
     }
     case 'worlds.backup': {
       const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { LauncherContext, normalizeProfile, parseLevelDat, readLevelDatInfo, silentLogger } from '../src/index';
+import { LauncherContext, normalizeManualSeed, normalizeProfile, parseLevelDat, readLevelDatInfo, silentLogger } from '../src/index';
 
 function nbtString(name: string, value: string): Buffer {
   const nameBuf = Buffer.from(name, 'utf8');
@@ -68,6 +68,26 @@ describe('level.dat NBT：读取世界种子（备份/扫描标注）', () => {
   it('无效/损坏的 level.dat 不抛错，seed 为 null', () => {
     expect(parseLevelDat(Buffer.from('not a level.dat')).seed).toBeNull();
     expect(parseLevelDat(Buffer.from([10, 0, 0, 0])).seed).toBeNull();
+  });
+
+  it('合法 NBT 但 Data 不含 Seed / WorldGenSettings（精简 level.dat）：解析不报错，seed 为 null', () => {
+    const dat = buildLevelDat({ levelName: '20261223', versionName: '26.4.1' });
+    const info = parseLevelDat(dat);
+    expect(info.seed).toBeNull();
+    expect(info.levelName).toBe('20261223');
+    expect(info.versionName).toBe('26.4.1');
+  });
+
+  it('手动种子规范化：接受 64 位整数并规范化，拒绝非整数/越界/空值', () => {
+    expect(normalizeManualSeed(' -648181671033107903 ')).toBe('-648181671033107903');
+    expect(normalizeManualSeed('+00042')).toBe('42');
+    expect(normalizeManualSeed('-9223372036854775808')).toBe('-9223372036854775808');
+    expect(normalizeManualSeed('9223372036854775807')).toBe('9223372036854775807');
+    expect(() => normalizeManualSeed('')).toThrow(/种子不能为空/);
+    expect(() => normalizeManualSeed('hello')).toThrow(/种子格式无效/);
+    expect(() => normalizeManualSeed('1.5')).toThrow(/种子格式无效/);
+    expect(() => normalizeManualSeed('9223372036854775808')).toThrow(/超出 64 位/);
+    expect(() => normalizeManualSeed('-9223372036854775809')).toThrow(/超出 64 位/);
   });
 
   it('readLevelDatInfo 读取世界目录中的 level.dat；缺失时返回 null', async () => {
@@ -233,5 +253,48 @@ describe('世界备份：资源库保存副本，标注种子与体积，运行�
     await expect(fsp.access(backup.backupPath)).rejects.toThrow();
     expect(await fsp.readFile(path.join(dataDir, 'instances', 'pa', 'saves', 'AlphaWorld', 'region', 'r.0.0.mca'), 'utf8')).toBe('region:alpha-v1');
     await expect(ctx.restoreWorldBackupToProfile(backup.id, 'pb')).rejects.toMatchObject({ code: 'WORLD_BACKUP_NOT_FOUND' });
+  });
+
+  it('level.dat 不含种子时：可手动输入种子（保存到世界记录、扫描保留、备份标注手动种子）并可清除', async () => {
+    // 模拟用户的精简 level.dat：合法 NBT 但无 Seed / WorldGenSettings
+    await writeWorld(path.join(dataDir, 'instances', 'pa', 'saves', 'NoSeedWorld'), buildLevelDat({ levelName: 'NoSeedWorld', versionName: '26.4.1' }), 'noseed');
+    const scan = await ctx.scanWorlds();
+    const noSeed = scan.worlds.find((w) => w.name === 'NoSeedWorld')!;
+    expect(noSeed.seed).toBeNull();
+    expect(noSeed.manualSeed).toBeUndefined();
+
+    // 未手动输入时备份：种子为未知（null），不错误地写入任何种子
+    const backupNoSeed = await ctx.createWorldBackup(noSeed.id);
+    expect(backupNoSeed.seed).toBeNull();
+    expect(backupNoSeed.seedManual).toBeUndefined();
+
+    // 手动设置种子（用户报告的世界种子）
+    const updated = await ctx.setWorldManualSeed(noSeed.id, '-648181671033107903');
+    expect(updated.manualSeed).toBe('-648181671033107903');
+    expect(updated.seed).toBe('-648181671033107903');
+    // 重新扫描不应清除手动种子
+    const rescan = await ctx.scanWorlds();
+    const afterRescan = rescan.worlds.find((w) => w.id === noSeed.id)!;
+    expect(afterRescan.manualSeed).toBe('-648181671033107903');
+    expect(afterRescan.seed).toBe('-648181671033107903');
+
+    // 带手动种子的备份：记录种子与 seedManual 标记
+    const backupManual = await ctx.createWorldBackup(noSeed.id);
+    expect(backupManual.seed).toBe('-648181671033107903');
+    expect(backupManual.seedManual).toBe(true);
+    expect((await ctx.listWorldBackups()).find((b) => b.id === backupManual.id)?.seedManual).toBe(true);
+
+    // 备份时直接传入 manualSeed（可覆盖/首次设置），并校验非法种子
+    await expect(ctx.createWorldBackup(noSeed.id, { manualSeed: 'not-a-seed' })).rejects.toMatchObject({ code: 'WORLD_SEED_INVALID' });
+    const backupWithSeedOption = await ctx.createWorldBackup(noSeed.id, { manualSeed: '123456789' });
+    expect(backupWithSeedOption.seed).toBe('123456789');
+    expect(backupWithSeedOption.seedManual).toBe(true);
+    expect((await ctx.listWorlds()).find((w) => w.id === noSeed.id)?.manualSeed).toBe('123456789');
+
+    // 清除手动种子后恢复自动读取（level.dat 仍无种子 → 未知）
+    const cleared = await ctx.setWorldManualSeed(noSeed.id, null);
+    expect(cleared.manualSeed).toBeUndefined();
+    expect(cleared.seed).toBeNull();
+    await expect(ctx.setWorldManualSeed(noSeed.id, '1.2')).rejects.toMatchObject({ code: 'WORLD_SEED_INVALID' });
   });
 });

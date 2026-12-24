@@ -1,5 +1,41 @@
 # CHANGELOG
 
+## [0.7.1] - 2026-12-24
+
+### 调查结论：`level.dat` 确实不含种子（解析器正常）
+
+- 用户提供 `H:\Minecraft\Data\instances\fabric-26-4-1\saves\20261223\level.dat` 检查结果：文件是有效的 gzip 压缩 NBT（476 字节 → 解压 611 字节，`Data` 复合标签），包含 `difficulty_settings`、`hardcore`、`spawn`、`Player` 相关字段、`DataPacks`、`LevelName=20261223`、`Version.Name=26.4.1` 等，但**整个文件中不存在 `Seed` 或 `WorldGenSettings` 字段（也不存在任何包含 `seed` 的键）**——并非 NBT 解析器错误，而是该 `level.dat` 本身未保存种子（精简/被剥离的世界数据）。
+- 因此按用户要求新增**手动输入世界种子**功能，在 `level.dat` 不含种子或解析失败时使用；解析器继续对合法但不含种子的 NBT 正常返回 `seed: null`（新增对应回归测试）。
+
+### 手动输入世界种子
+
+- **核心**（`library/worlds.ts`、`context.ts`）：
+  - `WorldRecord.manualSeed?: string`：用户手动输入的种子，**优先于**从 `level.dat` 自动读取的 `seed`（`WorldView.seed` 返回生效种子：`manualSeed ?? 自动读取`）；`scanWorlds` 重扫时通过 `WorldStore.upsert` 保留手动种子。`WorldBackupRecord` 新增 `seedManual?: boolean` 标记种子来自手动输入。
+  - `normalizeManualSeed(input)`：校验并规范化 64 位有符号整数（允许前后空白与 `+` 号，拒绝空值/非整数/小数/超出 `-9223372036854775808..9223372036854775807`），错误码 `WORLD_SEED_INVALID` 并给出格式建议。
+  - `setWorldManualSeed(worldId, seed | null)`：设置手动种子或清除（`null`/空 → 恢复自动读取）；`createWorldBackup(worldId, {manualSeed?})` 可在备份时直接传入并保存手动种子，备份记录优先使用手动种子（`seedManual: true`），否则从备份副本的 `level.dat` 读取。`WorldStore.setManualSeed` 持久化到 `library/worlds.json`。
+  - 新增 IPC `worlds.setSeed`；`WorldBackupOptions` 新增 `manualSeed?`。
+- **桌面端 UI**（`WorldsPanel`）：
+  - 世界表格“种子”列：显示生效种子；手动种子带“手动”徽标；每行新增“设置种子…”（未知种子时显示“手动设置种子…”）按钮，打开种子设置弹窗（提示当前生效种子；`level.dat` 无种子时显示原因说明；仅接受 64 位整数；可“清除手动种子”恢复自动读取）。
+  - 备份弹窗：若世界种子未知，显示提示“无法从 level.dat 读取世界种子（可能未包含 Seed / WorldGenSettings.seed 字段，或解析失败）”并新增“手动输入世界种子（可选）”输入框；填写后在备份前校验并保存为世界记录的手动种子，用于本次备份种子标注（留空则种子为未知）；种子非法时给出可读错误。备份表格的种子列对手动种子显示“手动”徽标。
+- **CLI**：`world set-seed <世界ID> <种子>` / `world set-seed <世界ID> --clear`；`world backup <世界ID> [--force-running] [--seed <种子>]`；`world list` 手动种子显示“（手动）”；`world backups` 与备份输出标注“（手动）”。
+- 版本号升至 **0.7.1**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent）。
+
+### 验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 160 个测试全部通过**。`world-backup.test.ts` 新增 3 个用例：
+  - 合法 NBT 但不含 `Seed`/`WorldGenSettings`（精简 `level.dat`，与用户文件结构一致）：`parseLevelDat` 不报错，`seed: null`，仍能读取 `LevelName`/`Version.Name`；
+  - `normalizeManualSeed`：接受并规范化 `-648181671033107903` / `+00042` / 64 位边界值；拒绝空值、非整数、小数与越界值；
+  - 无种子世界完整流程：扫描后 `seed: null` → 未手动输入直接备份 `seed: null, seedManual` 未设置 → `setWorldManualSeed('-648181671033107903')` 后生效种子与手动种子正确 → 重新扫描保留手动种子 → 备份记录 `seed: '-648181671033107903', seedManual: true` → 备份时 `manualSeed` 选项覆盖/校验（非法值报 `WORLD_SEED_INVALID`）→ 清除手动种子后恢复自动读取（无种子 world 回到未知）。
+- 桌面端 `pnpm e2e` 通过（既有世界/备份区域与其余步骤无回归）。
+- **真实 CLI 验证（`.dev-data`，未触碰真实用户数据目录与用户的世界文件）**：模拟用户的精简 `level.dat`（合法 NBT、无 Seed）创建 `NoSeedWorld` → `world scan` 显示“种子 未知”；`world set-seed <id> -648181671033107903` 成功；`world list` 显示“种子 -648181671033107903（手动）”；`world backup <id>` 备份记录标注种子（手动输入）；`world backups` 显示“（手动）”；`world set-seed <id> abc` 返回可读格式错误；`world set-seed <id> --clear` 恢复自动读取（未知）。验证后已清理测试世界、世界记录与备份。
+
+### 已知限制（0.7.1）
+
+- 手动种子只作为元数据（显示/备份标注/恢复信息），**不会修改世界文件或游戏内种子**；世界实际生成仍由游戏存档决定。
+- 仅接受 64 位有符号整数种子（可带负号）；文本种子需先在游戏或工具中转换为数字种子。
+- 手动种子针对资源库世界记录；已创建且种子为“未知”的备份不会自动更新，需要为世界设置手动种子后重新备份（或删除旧备份）。
+- 其余限制同 v0.7.0（备份为未压缩完整副本、不计入 CAS 对象统计、来源运行检测仅限启动器托管进程等）。
+
 ## [0.7.0] - 2026-12-24
 
 ### 世界纳入资源库类型下拉框
