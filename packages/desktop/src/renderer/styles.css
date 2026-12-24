@@ -2239,3 +2239,24 @@ summary:focus-visible {
 .keep-hint-warn {
   color: var(--amber, #f59e0b) !important;
 }
+
+/* 世界面板（资源库类型下拉框内）与备份 */
+.worlds-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.backup-section {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.world-seed {
+  word-break: break-all;
+}

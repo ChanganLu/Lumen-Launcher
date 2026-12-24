@@ -218,3 +218,19 @@
   - 适用侧解析必须有**唯一后端入口** `LauncherContext.resolveRequirementSide(profile, req, cache)`，并暴露 `getProfileModSides(profileId)`（IPC `profiles.modSides`）。解析顺序：`local.side` → 锁文件 `LockedModFile.side` → 资源库索引元数据（本地 `req.local.sha1` / 锁定文件 `locked.sha1` 的 `side`）→ 读取资源库对象字节 `inspectImportMetadata` → Modrinth 项目 `client_side`/`server_side`（按项目 key 缓存，避免重复请求；离线/失败按未知）。对话框加载/切换配置时异步取 `sides` 数组（顺序对应 `profile.mods`），加载期间显示 Spinner，失败回退锁文件/本地元数据并给出提示。
   - 逐模组“是-否滑块”的选择通过 `keepMods` / `excludeMods`（匹配候选必须同时包含 `project`、`projectId`、`source:project`、`source:projectId`、`title`、`local.modId`，大小写不敏感）传给后端；UI 生成的键是 `${source}:${projectId ?? project}`，旧后端候选漏了 `${source}:${projectId}`，会导致带 projectId 的远端模组开关无效——已补齐并在单测中覆盖。语义：仅客户端模组未被选中保留 → `skippedClientMods`；选中保留 → `forcedKeptMods`（本地条目写 `allowIncompatible` 与原因）；非客户端被手动关闭 → `excludedMods`；`keepMods/forceKeep` 优先于 `excludeMods`。
   - 自定义开关的 `<input type="checkbox">` 为了样式用 `position:absolute; opacity:0; width:0; height:0` 隐藏：Playwright `waitForSelector` 默认等待 visible 会超时（报 locator resolved to hidden），应使用 `{ state: 'attached' }` 并点击包裹的 `.yesno-switch` label（点击 label 切换 checkbox）。同时补充 `input:focus-visible + .yesno-track` 焦点样式与 `input:disabled + .yesno-track` 禁用样式。
+## 33. 世界并入资源库类型下拉框：不要塞进 CAS entries，也不要再在底部追加独立卡片
+
+- **做法**：资源库页 `kindFilter` 新增特殊值 `world`（下拉项“世界”）；`filtered` 只对 `stats.entries`（CAS 对象）生效，`kindFilter === 'world'` 时主卡片内条件渲染 `WorldsPanel`（替代原底部 `<WorldsSection />` 卡片）。世界记录与备份分别是 `library/worlds.json` 与 `library/world-backups/index.json` 的独立数据结构，不属于 `LibraryStats.entries`（不能用对象表渲染）；共用搜索框 `query` 分别过滤世界/备份（名称、来源、种子、MC、路径），隐藏“仅多个 Profile 使用 / 仅校验异常”等对象专属筛选项。E2E 中通过 `selectOption('[data-testid="library-kind-filter"]','world')` 后等待 `worlds-panel` 验证。
+- **注意**：`kindFilter === 'world'` 时 `filtered.length === 0` 的“没有符合条件的资源对象”分支不能抢先渲染，必须在主卡片内容处先判断 `world` 分支。
+
+## 34. level.dat 种子解析：gzip NBT、现代字段位置与 64 位整数精度
+
+- **机制**：`level.dat` 是 gzip 压缩的 NBT（少数工具可能写未压缩 NBT）。旧版本种子在 `Data.Seed`（TAG_Long），**1.16+ 世界种子移到 `Data.WorldGenSettings.seed`（小写 `seed`）**，需要两者回退查找；种子为 64 位有符号整数，`Number` 会丢精度，必须 `readBigInt64BE` 后 `.toString()` 存为字符串展示/保存。
+- **实现**（`library/worldNbt.ts`）：`parseLevelDat` 先尝试 `zlib.gunzipSync`，失败按原始 NBT 解析；通用 NBT payload 读取器支持 Byte/Short/Int/Long/Float/Double/String/List/Compound，ByteArray/IntArray/LongArray 直接跳过；所有读取做越界/深度（256）/列表长度检查；Compound 用 `Object.create(null)` 并忽略 `__proto__` 等键名；任何异常返回 `{seed:null}`，扫描/备份继续。`readLevelDatInfo(worldDir)` 读取 `<world>/level.dat`，缺失时返回 `seed:null`（老记录在 `resolveWorldView` 中即时读取但直到重新扫描才持久化）。
+- **测试小坑**：构造 NBT 测试数据时 `Buffer.concat([header, ...nbtCompound(...), tail])` 会把 Buffer 展开成字节（`Received type number (10)`）——应直接传 Buffer 本身；`nbtCompound` 已包含类型+名字头与结束字节 0。
+
+## 35. 世界备份的存储边界、运行中确认与元数据
+
+- **存储**：`WorldBackupStore` 把副本放 `<libraryRoot>/world-backups/<id>/world/`，索引在 `<libraryRoot>/world-backups/index.json`（`WorldBackupRecord[]`，按 createdAt 倒序）。不复用 CAS `objects/`：备份是大体积完整未压缩副本，不进 `library/index.json`（因此不参与引用计数、对象统计与 `rebuildIndex` 的清理/校验）；但放在 library 根下使其随资源库目录迁移一起复制（`switchLibraryDir({migrate:true})` 的 `copyDirectory` 会包含 `world-backups/`）。备份 ID 用时间戳+随机后缀 `wb_<UTC时间>_<hex>`，若目录已存在则重新生成。
+- **运行中保护**：`resolveWorldView` 计算 `sourceRunning`（profile 来源看 `gameLauncher.isRunning`，server 来源看 `serverRunner.isRunning`）。`createWorldBackup` 默认在运行中抛 `WORLD_SOURCE_RUNNING`（message + suggestion 说明可能不完整/损坏），**只有显式 `allowRunning:true` 才继续并在记录标记 `forcedWhileRunning`**；UI 在 `sourceRunning` 时展示风险横幅+必选勾选框，后端若返回该错误也切换为确认态；CLI 需 `--force-running`。注意外部启动的游戏/服务端无法感知，只覆盖启动器托管进程。
+- **元数据**：体积/文件数来自 `copyDirectory` 返回的 `bytes/files`（不用额外遍历目录）；种子在复制完成后从备份副本的 `level.dat` 读取；失败清理半成品备份目录。恢复/导入复用 `copyWorldFolder`（同位置/目标存在默认拒绝/`overwrite` 才删除/目标运行中拒绝/进度）；删除备份仅 `rm` 备份目录并移除索引记录，原始世界不受影响。

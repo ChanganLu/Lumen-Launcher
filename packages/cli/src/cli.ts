@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.6.1';
+const VERSION = '0.7.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -101,6 +101,14 @@ const HELP = `Lumen Launcher CLI ${VERSION}
   world import-server <世界ID> <serverId> [--overwrite]
   world remove <世界ID>
       世界由资源库管理但只记录路径引用（不复制世界文件）；导入时由目标配置/服务端发起复制，--overwrite 会先删除已存在的目标世界
+  world backup <世界ID> [--force-running]
+      把世界复制备份到资源库（world-backups/），记录种子、体积、文件数等；来源正在运行时默认拒绝，--force-running 确认风险后强制备份
+  world backups
+      列出资源库中的世界备份（备份 ID、种子、体积、文件数、创建时间、来源）
+  world restore <备份ID> <profileId> [--name <目标文件夹名>] [--overwrite]
+  world restore-server <备份ID> <serverId> [--overwrite]
+  world delete-backup <备份ID>
+      从资源库恢复/删除世界备份（恢复时 --overwrite 会先删除已存在的目标世界；删除备份不影响原始世界）
 `;
 
 class CliError extends Error {}
@@ -1188,7 +1196,7 @@ function printWorldList(worlds: Awaited<ReturnType<LauncherContext['listWorlds']
   for (const w of worlds) {
     const kind = w.sourceKind === 'profile' ? '配置' : '服务端';
     const status = w.available ? '' : ' [不可用/缺少 level.dat]';
-    console.log(`  ${w.id}  ${w.name} · ${kind} ${w.sourceLabel} · MC ${w.mcVersion ?? '—'}${status}`);
+    console.log(`  ${w.id}  ${w.name} · ${kind} ${w.sourceLabel} · MC ${w.mcVersion ?? '—'} · 种子 ${w.seed ?? '未知'}${w.sourceRunning ? ' · 来源运行中' : ''}${status}`);
     console.log(`      路径：${w.resolvedPath ?? w.lastPath ?? '（来源已不存在）'}`);
   }
 }
@@ -1251,6 +1259,88 @@ async function cmdWorld(ctx: LauncherContext, argv: string[]): Promise<void> {
       printer.finish();
       throw error;
     }
+    return;
+  }
+  if (sub === 'backup') {
+    const args = parseArgs(rest, { booleans: ['force-running'] });
+    const worldId = args.positional[0];
+    if (!worldId) throw new CliError('用法：world backup <世界ID> [--force-running]');
+    const allowRunning = bool(args, 'force-running');
+    try {
+      const backup = await ctx.createWorldBackup(worldId, {
+        allowRunning,
+        onProgress: (p) => printer.update(p),
+      });
+      printer.finish();
+      console.log(`已备份世界「${backup.name}」到资源库：${backup.id}`);
+      console.log(`  种子：${backup.seed ?? '未知（无法读取 level.dat 种子）'}`);
+      console.log(`  体积：${(backup.sizeBytes / 1048576).toFixed(2)} MB · 文件 ${backup.files} 个`);
+      console.log(`  来源：${backup.sourceKind === 'profile' ? '配置' : '服务端'} ${backup.sourceId}${backup.mcVersion ? ` · MC ${backup.mcVersion}` : ''}${backup.loaderType ? ` · ${backup.loaderType}` : ''}`);
+      console.log(`  备份位置：${backup.backupPath}`);
+      if (backup.forcedWhileRunning) console.log('  注意：备份时来源正在运行，已按用户确认强制备份；该备份可能包含写入中的不完整数据。');
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'backups') {
+    const backups = await ctx.listWorldBackups();
+    if (backups.length === 0) {
+      console.log('（资源库中还没有世界备份；使用 lumen world backup <世界ID> 创建）');
+      return;
+    }
+    const total = backups.reduce((sum, b) => sum + b.sizeBytes, 0);
+    console.log(`资源库世界备份（${backups.length} 个，共 ${(total / 1048576).toFixed(1)} MB）：`);
+    for (const b of backups) {
+      const src = b.sourceKind === 'profile' ? `配置 ${b.sourceId}` : `服务端 ${b.sourceId}`;
+      console.log(`  ${b.id}  ${b.name} · 种子 ${b.seed ?? '未知'} · ${(b.sizeBytes / 1048576).toFixed(2)} MB / ${b.files} 个文件 · 创建于 ${b.createdAt} · 来源 ${src}${b.forcedWhileRunning ? '（运行中强制备份）' : ''}${b.available ? '' : ' [备份文件缺失]'}`);
+      console.log(`      路径：${b.backupPath}`);
+    }
+    return;
+  }
+  if (sub === 'restore') {
+    const args = parseArgs(rest, { booleans: ['overwrite'] });
+    const backupId = args.positional[0];
+    const profileId = args.positional[1];
+    if (!backupId || !profileId) throw new CliError('用法：world restore <备份ID> <profileId> [--name <目标文件夹名>] [--overwrite]');
+    try {
+      const result = await ctx.restoreWorldBackupToProfile(backupId, profileId, {
+        targetName: str(args, 'name'),
+        overwrite: bool(args, 'overwrite'),
+        onProgress: (p) => printer.update(p),
+      });
+      printer.finish();
+      console.log(`已从备份恢复世界「${result.worldName}」到配置 ${profileId}：${result.targetPath}（${result.files} 个文件，${(result.bytes / 1048576).toFixed(1)} MB）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'restore-server') {
+    const args = parseArgs(rest, { booleans: ['overwrite'] });
+    const backupId = args.positional[0];
+    const serverId = args.positional[1];
+    if (!backupId || !serverId) throw new CliError('用法：world restore-server <备份ID> <serverId> [--overwrite]');
+    try {
+      const result = await ctx.restoreWorldBackupToServer(backupId, serverId, {
+        overwrite: bool(args, 'overwrite'),
+        onProgress: (p) => printer.update(p),
+      });
+      printer.finish();
+      console.log(`已从备份恢复世界「${result.worldName}」到服务端 ${serverId}：${result.targetPath}（${result.files} 个文件，${(result.bytes / 1048576).toFixed(1)} MB）`);
+    } catch (error) {
+      printer.finish();
+      throw error;
+    }
+    return;
+  }
+  if (sub === 'delete-backup') {
+    const backupId = rest[0];
+    if (!backupId) throw new CliError('用法：world delete-backup <备份ID>');
+    const result = await ctx.deleteWorldBackup(backupId);
+    console.log(`已删除世界备份「${result.removed.name}」（${result.removed.id}）；原始世界不受影响。`);
     return;
   }
   throw new CliError(`未知的 world 子命令：${sub}`);

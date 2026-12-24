@@ -16,13 +16,13 @@
 | --- | --- |
 | 安装依赖 | `pnpm install` |
 | 全量类型检查 | `pnpm typecheck`（`tsc --noEmit -p tsconfig.json`） |
-| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 16 个测试文件 / 150 个测试） |
+| 单元 / 集成测试 | `pnpm test`（`vitest run`，位于 `packages/core`，当前 17 个测试文件 / 157 个测试） |
 | 构建全部产物 | `pnpm build`（= `build:cli` + `build:desktop`） |
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
 | 启动桌面端 | `pnpm start`（前置 `pnpm build:desktop`） |
 | 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时目录：通过 `LUMEN_USER_DATA_DIR` 隔离 Electron userData 与初始数据目录，覆盖配置/模组/主题/账号/共享存储/资源库与数据目录迁移）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录（`LUMEN_DATA_DIR`）做深色/浅色主题视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
-| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`）；服务端 `server start/import-profile`；世界 `world scan/list/import-profile/import-server/remove` |
+| CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`）；服务端 `server start/import-profile`；世界 `world scan/list/import-profile/import-server/remove/backup/backups/restore/restore-server/delete-backup` |
 | 最小示例 | `pnpm example:minimal`（见下） |
 
 ### 最小示例（指定 MC 版本 + 加载器创建 Profile，自动下载并启动到主菜单）
@@ -64,7 +64,8 @@ packages/
       library/usage.ts      引用计数扫描（仅展示）
       library/materialize.ts      物化策略：CopyStrategy / SharedStrategy（硬链接/符号链接，实验性开关门控）
       library/installer.ts  期望文件清单、分阶段下载入库、物化、轻量校验（stat 缓存+按需哈希）、修复
-      library/worlds.ts     WorldStore（<libraryRoot>/worlds.json）世界路径引用记录、WorldView/导入结果类型、文件夹名清洗、level.dat 检测（扫描不复制世界文件）
+      library/worlds.ts     WorldStore（<libraryRoot>/worlds.json）世界路径引用记录（含 seed）、WorldBackupStore（<libraryRoot>/world-backups/<id>/world + index.json 实际备份副本与种子/体积/文件数/强制备份标记）、WorldView/导入结果类型、文件夹名清洗、level.dat 检测
+      library/worldNbt.ts   level.dat NBT（gzip/原始）解析：Data.Seed / Data.WorldGenSettings.seed（BigInt→字符串）、LevelName、Version.Name；失败返回 seed:null
       mojang/*              版本清单、版本 JSON、rules、libraries 解析、资源索引、Java 运行时、MojangService
       loaders/fabric.ts     Fabric Meta：加载器列表、游戏版本列表、profile JSON、Maven 校验侧车补全、兼容性校验、fabric-installer 信息
       loaders/forge.ts      Forge：maven-metadata / promotions（推荐/latest）、安装器信息与 .sha1
@@ -87,7 +88,7 @@ packages/
     src/main/main.ts        主进程：窗口、IPC（lumen:invoke）、事件推送（lumen:event）
     src/preload/preload.ts  contextBridge 暴露 window.lumen（invoke + onEvent）
     src/shared/api.ts       IPC 方法与事件类型
-    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog；LibraryPickerDialog；ImportProfileServerDialog 从配置导入服务端；WorldsSection 世界引用列表/复制弹窗；服务端卡片启动/停止/控制台）
+    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog；LibraryPickerDialog；ImportProfileServerDialog 从配置导入服务端；WorldsSection 导出 WorldsPanel（在资源库类型下拉选择“世界”时显示：世界引用列表/备份弹窗/备份表格/复制与恢复弹窗）；服务端卡片启动/停止/控制台）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
     e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
 docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）/ APP_REVIEW.md（英文，面向 Mojang 应用审批的说明）
@@ -108,12 +109,13 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `library-mods.test.ts`：模组适用侧（Modrinth client_side/server_side 映射、Fabric environment、旧 mcmod.info 标记、Forge 默认未知）、元数据读取 `inspectImportMetadata`、侧不匹配作为不兼容原因、`pickLibraryFileName`、资源库元数据保存/不覆盖已有字段、服务端从资源库导入（兼容/强制/重复/不存在/类型不符）。
   - `server-process.test.ts`：端口解析/setServerPort/allocateServerPort；ServerRunner EULA 与端口占用拒绝、mock 子进程启动参数/日志文件/Done 就绪/stdin stop 优雅停止/就绪前异常退出；importProfileToServer 保留版本/加载器、过滤仅客户端模组与资源包、forceKeep 标记。
   - `worlds.test.ts`：扫描 Profile/服务端世界只写 worlds.json 不复制 level.dat；Profile→Profile 复制/目标存在拒绝/改名/覆盖/同位置拒绝；Server↔Profile 双向复制、移除记录不删文件、来源缺失报 WORLD_SOURCE_MISSING。
+  - `world-backup.test.ts`：NBT/level.dat 种子解析（Data.Seed 大整数、WorldGenSettings.seed 负数、LevelName/Version、损坏返回 null）；扫描记录种子；备份副本写入 library/world-backups 并记录种子/体积/文件数/来源；来源运行中默认拒绝 WORLD_SOURCE_RUNNING 与 allowRunning 强制标记；备份恢复配置/服务端（覆盖/运行中拒绝）；删除备份不影响原始世界。
   - `profile-import-sides.test.ts`：getProfileModSides 从资源库索引元数据/文件内容/Modrinth 项目（mock fetch）解析适用侧；keepMods/excludeMods 逐模组保留与否及 excludedMods/skippedClientMods/forcedKeptMods 分类。
   - `auth.test.ts`：本地 mock Microsoft/Xbox/Minecraft 服务，覆盖设备码请求格式、pending/slow_down/expired/declined、XErr 与未拥有游戏、403 `Invalid app registration` 白名单错误映射、期望账号校验、取消、完整令牌链请求体、账号存储、令牌复用/自动刷新/轮换/撤销重登、多账号切换、命令行脱敏。
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
   - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏。
-- 预期输出：`Test Files 16 passed (16)`，`Tests 150 passed (150)`。
-- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框（等待适用侧解析、sodium 不再显示未知、点击是/否滑块后摘要变化）与新建弹窗、资源库导入按钮/世界管理区域与重建索引。
+- 预期输出：`Test Files 17 passed (17)`，`Tests 157 passed (157)`。
+- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框（等待适用侧解析、sodium 不再显示未知、点击是/否滑块后摘要变化）与新建弹窗、资源库导入按钮/重建索引/类型下拉选择“世界”后显示世界与备份区域。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
 ## 关键约定
@@ -122,7 +124,7 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - **模组适用侧与资源库导入**：`ModSide = client | server | both | unknown`；资源库 `LibraryObjectMeta.side`（模组必有）+ `modId/version/format`。Fabric `environment`（缺省 `*` → both）、旧 `mcmod.info` 的 `clientSideOnly/serverSideOnly`、Modrinth `client_side/server_side` 可判断；**Forge/NeoForge mods.toml 无标准模组级侧字段 → unknown**（不要用依赖项 `side` 推断）。`ImportTarget.environment`（默认 client / 服务端为 server）参与导入检查：仅客户端模组 → 服务端或仅服务端模组 → 客户端会给出不兼容原因，允许强制导入。旧资源库模组缺 side 时由 `listLibraryFiles`/检查/导入读取字节补全（`inspectImportMetadata`；unknown 也缓存）；`registerObject` 只覆盖已定义字段。从资源库导入：`importFileToLibrary`、`listLibraryFiles`、`inspectLibraryImport`/`importLibraryObject`（Profile）、`inspectServerLibraryMod`/`importServerLibraryMod`（服务端）；条目为 `source:'local'`，若资源库仅有非 SHA1 对象则补写 SHA1 对象，文件名由 `pickLibraryFileName` 生成（标题 → modId-version.jar）。CLI：`library import/list`、`profile import-library`、`server import-library-mod`。见 PITFALLS #25–#27。
 - **服务端进程与端口**：`ServerRunner`（`context.startServer/stopServer/...`）启动前检查 EULA 已同意、端口空闲（`probePortAvailable`）、启动文件存在，用 `JavaService.ensureJava` 选 Java 后在服务端目录 spawn（jar 型 `-jar <jar> nogui`；Forge/NeoForge `@user_jvm_args.txt @win/unix_args.txt nogui`），stdout/stderr 行收集最近 300 行并写 `<serverDir>/logs/lumen-server-*.log`，`Done (...)!` 才置 running；停止默认 stdin `stop\n` 等待（默认 20s）超时/force 强杀；桌面端事件 `server-log`/`server-state`，`before-quit` 先尝试停止全部运行中服务端；运行中禁止删除服务端（`SERVER_RUNNING`）与切换数据目录（`DATA_DIR_BUSY`）。创建服务端时 `allocateServerPort` 从 25565 起自动避让已有实例 `server.properties` 端口与系统占用（`isPortAvailable` 可注入测试）；`ServerDetails.port/levelName` 解析自 server.properties；启动时端口被占用报 `SERVER_PORT_IN_USE`。见 PITFALLS #28–#29。
 - **从配置导入服务端**：`context.importProfileToServer({profileId, name?, forceKeep?, keepMods?, excludeMods?})` 保留 MC 版本与 loader 类型/版本，遍历 `profile.mods` 经唯一后端入口 `resolveRequirementSide`（local.side → 锁文件 side → 资源库索引元数据 local/locked sha1 → CAS 文件 `inspectImportMetadata` → Modrinth 项目 client_side/server_side 缓存 → unknown；`getProfileModSides(profileId)` / IPC `profiles.modSides` 供对话框使用）判定 side；默认过滤仅客户端模组（`skippedClientMods`）与全部资源包；`keepMods`/`forceKeep` 强制保留仅客户端（本地写 `allowIncompatible`+原因，记为 `forcedKeptMods`），`excludeMods` 手动排除非客户端模组（`excludedMods`，keep 优先），匹配候选含 project/projectId/`source:project`/`source:projectId`/title/local modId；逐个 `addServerMod`，失败收集 `failedMods`。UI `ImportProfileServerDialog` 每模组“是-否”保留滑块（默认仅客户端=否）与实时摘要，IPC `profiles.modSides`；CLI `server import-profile [--force-keep]... [--exclude]...`。见 PITFALLS #30、#32。
-- **世界（路径引用）**：`WorldStore` 在 `<libraryRoot>/worlds.json` 记录来源（profile/server + sourceId + relativePath），`scanWorlds` 只扫描 Profile `saves/*` 与服务端 `<level-name>`（需 `level.dat`）并记录路径，不哈希/不复制/不统计大小；`importWorldToProfile` 复制到目标 Profile `saves/<name>`（可 `targetName`），`importWorldToServer` 复制到服务端 `<level-name>`；目标存在默认 `WORLD_TARGET_EXISTS`（`overwrite` 才先删后复制，永久删除）、同位置 `WORLD_SAME_LOCATION`、来源/目标运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`）；`removeWorld` 只删记录。UI LibraryPage `WorldsSection`；CLI `world scan/list/remove/import-profile/import-server`。见 PITFALLS #31。
+- **世界（路径引用与备份）**：资源库页类型下拉框含“世界”选项（选中显示 `WorldsPanel`，非对象表 kind）。`WorldStore` 在 `<libraryRoot>/worlds.json` 记录来源（profile/server + sourceId + relativePath + seed）；`scanWorlds` 只扫描 Profile `saves/*` 与服务端 `<level-name>`（需 `level.dat`）并记录路径与种子（`parseLevelDat` 支持 Data.Seed / Data.WorldGenSettings.seed），不哈希/不复制/不统计大小；`WorldView.sourceRunning` 标记来源运行中。`importWorldToProfile` 复制到目标 Profile `saves/<name>`（可 `targetName`），`importWorldToServer` 复制到服务端 `<level-name>`；目标存在默认 `WORLD_TARGET_EXISTS`（`overwrite` 才先删后复制，永久删除）、同位置 `WORLD_SAME_LOCATION`、来源/目标运行中拒绝（`GAME_RUNNING`/`SERVER_RUNNING`）；`removeWorld` 只删记录。**世界备份**：`createWorldBackup(worldId,{allowRunning?})` 把完整世界副本复制到 `<libraryRoot>/world-backups/<id>/world` 并写入 `world-backups/index.json`（种子、体积 sizeBytes、文件数 files、来源、createdAt、forcedWhileRunning）；来源运行中默认抛 `WORLD_SOURCE_RUNNING` 并说明风险，只有显式 `allowRunning:true`（UI 风险勾选/CLI `--force-running`）才强制备份；`listWorldBackups`、`deleteWorldBackup`（仅删副本与记录，不影响原始世界）、`restoreWorldBackupToProfile/Server` 复用复制保护。备份副本属于资源库目录（随库迁移）但不属于 CAS 对象索引（不计入对象统计/引用计数/重建索引）。UI `WorldsPanel` 备份弹窗（运行中风险提示+必勾选确认）、备份表格（种子/体积/文件数/恢复/删除）；CLI `world scan/list/remove/import-profile/import-server/backup/backups/restore/restore-server/delete-backup`。见 PITFALLS #31、#33–#35。
 - **Forge / NeoForge**：解析会运行官方安装器（`loader-installs/client-<type>-<mc>-<ver>`，marker `.lumen-installed.json`），Forge 客户端带 URL 为空但由安装器本地生成的 `localArtifact`（`net.minecraftforge:forge:...:client`），必须从安装目录校验并 `addBuffer` 入库 CAS（PITFALLS #20）。NeoForge 官方 Maven 不可达时自动重打包安装器为 BMCLAPI 镜像（含 `+`→`%2B`）并用 `ensureObject` 预下载依赖库到 CAS 再复制到安装目录（429 退避），锁文件 URL 还原官方（PITFALLS #19）。
 - **服务端**：`ServerManager` 支持 vanilla/paper/purpur/fabric/forge/neoforge；`server.json` v2（`launch`、`loaderVersion`、`mods`/`lockedMods`）兼容旧 v1。删除必须 `{confirmed:true}`（UI 二次确认 / CLI `--yes`），只删 `servers/<id>` 不动资源库。仅 Fabric/Forge/NeoForge 可加模组（其它 `SERVER_NO_MODS`），模组下载入库后复制到 `mods/`，移除时只删此前接管的过期文件；EULA 仍只能显式确认后写入 `eula=true`（PITFALLS #23）。
 - **所有下载必须校验哈希**（Mojang 元数据/库/资源为 SHA1，Modrinth 优先 SHA1+SHA512，Paper 为 SHA256，Purpur 仅发布 MD5；无哈希的一律拒绝并报 `MISSING_HASH`）。下载先写带随机后缀的临时文件，校验通过后原子重命名；失败按次数重试并回退到另一个下载源（官方 ↔ BMCLAPI）。
@@ -145,7 +147,9 @@ accounts.json               Microsoft 正版账号（公开身份 + plain: 前�
 profiles/<id>.json          Profile 锁文件（人类可读 JSON；可含 instanceDir 自定义实例目录）
 library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）
 library/index.json          对象元数据（kind/name/source/size/verified…；模组另有 side/modId/version/format）
-library/worlds.json         世界路径引用记录（WorldRecord[]；只记录来源与相对路径，不含世界文件本体）
+library/worlds.json         世界路径引用记录（WorldRecord[]；来源、相对路径、seed、扫描时间；不含世界文件本体）
+library/world-backups/<id>/world   世界备份副本（完整复制的世界目录；随资源库迁移）
+library/world-backups/index.json  世界备份索引（id/name/source/seed/sizeBytes/files/createdAt/forcedWhileRunning）
 library/usage.json          引用计数（hash → {count, profiles[]}，仅展示）
 meta/                       版本清单、版本 JSON、资源索引、加载器 profile/版本缓存（forge-versions/promotions、neoforge-versions、fabric-game-versions 等）、pack_formats.json（可选缓存）、JRE 清单与运行时（meta/jre/）
 loader-installs/            Forge / NeoForge 客户端加载器安装目录（client-<type>-<mc>-<ver>/，含 versions/ 与 libraries/，供解析与入库）

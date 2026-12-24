@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.6.1';
+const APP_VERSION = '0.7.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -538,6 +538,35 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
     case 'worlds.importServer': {
       const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
       return context.importWorldToServer(asString(params.worldId, 'worldId'), asString(params.serverId, 'serverId'), {
+        overwrite: params.overwrite === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'worlds.backup': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.createWorldBackup(asString(params.worldId, 'worldId'), {
+        allowRunning: params.allowRunning === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'worlds.backups':
+      return context.listWorldBackups();
+    case 'worlds.deleteBackup':
+      return context.deleteWorldBackup(asString(params.id, 'id'));
+    case 'worlds.restoreBackupProfile': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.restoreWorldBackupToProfile(asString(params.backupId, 'backupId'), asString(params.profileId, 'profileId'), {
+        targetName: typeof params.targetName === 'string' ? params.targetName : undefined,
+        overwrite: params.overwrite === true,
+        jobId,
+        onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
+      });
+    }
+    case 'worlds.restoreBackupServer': {
+      const jobId = typeof params.jobId === 'string' ? params.jobId : undefined;
+      return context.restoreWorldBackupToServer(asString(params.backupId, 'backupId'), asString(params.serverId, 'serverId'), {
         overwrite: params.overwrite === true,
         jobId,
         onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),

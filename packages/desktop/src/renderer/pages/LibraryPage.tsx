@@ -3,7 +3,7 @@ import type { ImportInspection, ImportKind, JobProgress, RebuildResultDTO } from
 import type { LibraryStats } from '@lumen/core';
 import { call, formatBytes, formatTime, modSideLabel, modSideTone, newJobId, shortHash } from '../lib';
 import { Badge, ProgressBar, Spinner, useToast } from '../ui';
-import { WorldsSection } from './WorldsSection';
+import { WorldsPanel } from './WorldsSection';
 
 const KIND_LABELS: Record<string, string> = {
   client: '游戏本体',
@@ -161,17 +161,23 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
 
       <div className="card">
         <div className="filter-row">
-          <select className="select" value={kindFilter} onChange={(e) => { setKindFilter(e.target.value); setVisibleCount(PAGE_SIZE); }}>
+          <select
+            className="select"
+            data-testid="library-kind-filter"
+            value={kindFilter}
+            onChange={(e) => { setKindFilter(e.target.value); setVisibleCount(PAGE_SIZE); }}
+          >
             <option value="all">全部类型</option>
             {kinds.map((kind) => (
               <option key={kind} value={kind}>
                 {KIND_LABELS[kind] ?? kind}
               </option>
             ))}
+            <option value="world">世界</option>
           </select>
           <input
             className="input grow"
-            placeholder="搜索名称、哈希或来源…"
+            placeholder={kindFilter === 'world' ? '搜索世界名称、来源、种子或路径…' : '搜索名称、哈希或来源…'}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -179,16 +185,22 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
             }}
             data-testid="library-search"
           />
-          <label className="radio-line">
-            <input type="checkbox" checked={onlyShared} onChange={(e) => setOnlyShared(e.target.checked)} />
-            <span>仅显示被多个 Profile 使用</span>
-          </label>
-          <label className="radio-line">
-            <input type="checkbox" checked={onlyCorrupt} onChange={(e) => setOnlyCorrupt(e.target.checked)} />
-            <span>仅显示校验异常</span>
-          </label>
+          {kindFilter !== 'world' ? (
+            <>
+              <label className="radio-line">
+                <input type="checkbox" checked={onlyShared} onChange={(e) => setOnlyShared(e.target.checked)} />
+                <span>仅显示被多个 Profile 使用</span>
+              </label>
+              <label className="radio-line">
+                <input type="checkbox" checked={onlyCorrupt} onChange={(e) => setOnlyCorrupt(e.target.checked)} />
+                <span>仅显示校验异常</span>
+              </label>
+            </>
+          ) : null}
         </div>
-        {loading && !stats ? (
+        {kindFilter === 'world' ? (
+          <WorldsPanel progressMap={progressMap} query={query} />
+        ) : loading && !stats ? (
           <Spinner label="加载资源库…" />
         ) : filtered.length === 0 ? (
           <div className="muted small">没有符合条件的资源对象。</div>
@@ -262,7 +274,6 @@ export function LibraryPage({ progressMap }: { progressMap: Record<string, JobPr
           </>
         )}
       </div>
-      <WorldsSection progressMap={progressMap} />
     </div>
   );
 }

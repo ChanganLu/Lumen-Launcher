@@ -33,7 +33,7 @@ Other network access is limited to public, official content APIs used to downloa
 - **Servers**: creates Paper (Fill v3 API), Purpur, Fabric, Forge, NeoForge or Vanilla server instances in a directory separate from client instances, verifies downloaded files / installer output, and generates `server.properties` plus an `eula=false` template. Accepting the Minecraft EULA always requires explicit user confirmation. Server instances can be deleted after confirmation (the shared library is never deleted), and Fabric/Forge/NeoForge servers support adding/removing mods (Modrinth, CurseForge with the user's key, local files, or library objects with the same compatibility check and force-import flow).
 - **Server process control & ports**: start/stop servers directly from the desktop app (managed background process with live console output and graceful `stop` via stdin, falling back to force-kill on timeout) or foreground via CLI `lumen server start`. On creation each server automatically gets a free port starting at 25565 (skipping ports configured on other instances and ports already bound on the system); startup re-checks the port and reports a readable error if it is occupied.
 - **Import a server from a game profile**: keep the profile's Minecraft version and loader/loader version, automatically filter out client-only mods and resource packs (servers do not load client resource packs). The import dialog resolves each mod's side from the backend (profile metadata, content-addressed library metadata/file contents, or Modrinth project data) and gives every mod a **Yes/No keep switch** (default off for client-only mods, on otherwise); keeping a client-only mod force-imports it (the server/loader will report an error at startup if incompatible), and any mod can be excluded manually. Failed mods are reported without aborting the import.
-- **Worlds in the library (path references)**: the library can scan and record worlds from profiles (`saves/<world>`) and servers (`level-name`) **without copying or hashing large world folders**; when importing into another profile or a server, the target copies the world folder. Existing targets are protected unless overwrite is explicitly enabled, and running games/servers are refused to avoid copying live saves.
+- **Worlds in the library (path references, backups and seeds)**: "Worlds" is a type option in the Library type dropdown. The library can scan and record worlds from profiles (`saves/<world>`) and servers (`level-name`) **without copying or hashing large world folders**, reading the world seed from `level.dat` (Data.Seed or Data.WorldGenSettings.seed); when importing into another profile or a server, the target copies the world folder. Worlds can also be **backed up into the library** (`library/world-backups/<id>/world` with an index recording seed, size, file count, creation time and source); if the source game/server is currently running, the backup is refused by default and the UI/CLI requires an explicit risk confirmation (`强制备份` / `--force-running`) and marks the backup as forced-while-running. Backups can be restored to any profile or server. Existing targets are protected unless overwrite is explicitly enabled, and running targets are refused to avoid copying live saves.
 - **Experimental shared storage** (off by default): hard links / symbolic links into the resource library, gated behind a two-step confirmation with explicit risk text; turning it off restores real file copies.
 - **Directories & themes**: configurable data directory, library directory and per-profile instance directory; dark/light/system themes with five accent colors.
 
@@ -47,7 +47,7 @@ packages/core        @lumen/core — platform-independent launcher core (no Elec
   src/loaders        Fabric, Forge, NeoForge services and LoaderInstallerService (installer client/server flows)
   src/importer       local mod/resource pack inspection and bundled pack-format table
   src/modrinth, src/curseforge, src/server (Paper/Purpur/Fabric/Forge/NeoForge/Vanilla, ports, process runner, mods, delete), src/library (CAS, worlds.json path references), src/launch, src/profile
-  test               150 unit/integration tests (vitest, offline with local mock servers)
+  test               157 unit/integration tests (vitest, offline with local mock servers)
 packages/cli         @lumen/cli — command-line interface (Profile / library / Java / account / server)
 packages/desktop     @lumen/desktop — Electron + React desktop UI (Profiles / Servers / Library / Settings)
 docs/                reviewer notes, architecture/build notes, pitfalls, changelog, handoff notes
@@ -61,7 +61,7 @@ Requirements: Node.js ≥ 20, pnpm 12. (Windows is the primary tested platform; 
 ```bash
 pnpm install          # installs dependencies (see .npmrc for the Electron binary mirror)
 pnpm typecheck        # TypeScript type check
-pnpm test             # 150 unit/integration tests, no external network needed
+pnpm test             # 157 unit/integration tests, no external network needed
 pnpm build            # builds CLI and desktop app
 pnpm start            # launches the Electron desktop app
 pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu

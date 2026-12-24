@@ -19,6 +19,7 @@ export * from './library/materialize';
 export * from './library/usage';
 export * from './library/installer';
 export * from './library/worlds';
+export * from './library/worldNbt';
 export * from './mojang/rules';
 export * from './mojang/versionJson';
 export * from './mojang/mojangService';

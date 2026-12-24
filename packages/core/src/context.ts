@@ -23,21 +23,27 @@ import {
   Installer,
   type InstallReport,
   type JobHooks,
+  type JobProgress,
   type ValidationReport,
 } from './library/installer';
 import { resolveEffectiveStrategy, describeStorage, type EffectiveStrategy } from './library/materialize';
 import { ResourceLibrary, type LibraryObjectMeta, type UsageInfo } from './library/resourceLibrary';
 import { recomputeUsage } from './library/usage';
 import {
+  WorldBackupStore,
   WorldStore,
+  generateWorldBackupId,
   sanitizeWorldFolderName,
   worldDirHasLevelDat,
   worldRecordId,
+  type WorldBackupRecord,
+  type WorldBackupView,
   type WorldImportOptions,
   type WorldImportResult,
   type WorldRecord,
   type WorldView,
 } from './library/worlds';
+import { readLevelDatInfo } from './library/worldNbt';
 import { GameLauncher, lockMatchesProfile, type LaunchHandle, type LaunchRequest } from './launch/launcher';
 import { JavaService, type JavaProbe } from './launch/javaSelect';
 import { silentLogger, type Logger } from './logger';
@@ -166,6 +172,14 @@ export interface WorldScanResult {
   worlds: WorldView[];
 }
 
+export interface WorldBackupOptions {
+  /** 来源正在运行时仍强制备份（UI/CLI 必须先向用户说明风险并得到确认） */
+  allowRunning?: boolean;
+  signal?: AbortSignal;
+  jobId?: string;
+  onProgress?: (progress: JobProgress) => void;
+}
+
 /** 资源库中可供导入到 Profile / 服务端的模组或资源包对象 */
 export interface LibraryFileCandidate {
   hash: string;
@@ -242,6 +256,7 @@ export class LauncherContext {
   readonly servers: ServerManager;
   readonly serverRunner: ServerRunner;
   private readonly worldStore: WorldStore;
+  private readonly worldBackupStore: WorldBackupStore;
   readonly authService: AuthService;
 
   private readonly fetchImpl?: FetchLike;
@@ -250,7 +265,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.6.1';
+    this.launcherVersion = options.launcherVersion ?? '0.7.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -367,6 +382,7 @@ export class LauncherContext {
       logger: this.logger,
     });
     this.worldStore = new WorldStore(() => this.library.root);
+    this.worldBackupStore = new WorldBackupStore(() => this.library.root);
   }
 
   get curseForge(): CurseForgeClient {
@@ -393,7 +409,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.1'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -403,7 +419,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.1'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.7.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1504,32 +1520,34 @@ export class LauncherContext {
   // ---------------------------------------------------------------------------
 
   private async resolveWorldView(record: WorldRecord): Promise<WorldView> {
+    let resolvedPath: string | null = null;
+    let sourceAvailable = false;
+    let label = record.sourceKind === 'profile' ? `配置 ${record.sourceId}` : `服务端 ${record.sourceId}`;
     if (record.sourceKind === 'profile') {
-      let root: string | null = null;
-      let label = `配置 ${record.sourceId}`;
       try {
         const profile = await this.profiles.get(record.sourceId);
-        root = this.installer.layout(profile).root;
+        resolvedPath = path.join(this.installer.layout(profile).root, ...record.relativePath.split('/'));
+        sourceAvailable = true;
         label = `配置「${profile.name}」`;
       } catch {
-        root = null;
+        resolvedPath = null;
+        sourceAvailable = false;
       }
-      const resolvedPath = root ? path.join(root, ...record.relativePath.split('/')) : null;
-      const available = resolvedPath ? await worldDirHasLevelDat(resolvedPath) : false;
-      return { ...record, resolvedPath, sourceAvailable: root !== null, available, sourceLabel: label };
+    } else {
+      try {
+        const server = await this.servers.get(record.sourceId);
+        resolvedPath = path.join(server.dir, ...record.relativePath.split('/'));
+        sourceAvailable = true;
+        label = `服务端「${server.name}」`;
+      } catch {
+        resolvedPath = null;
+        sourceAvailable = false;
+      }
     }
-    let dir: string | null = null;
-    let label = `服务端 ${record.sourceId}`;
-    try {
-      const server = await this.servers.get(record.sourceId);
-      dir = server.dir;
-      label = `服务端「${server.name}」`;
-    } catch {
-      dir = null;
-    }
-    const resolvedPath = dir ? path.join(dir, ...record.relativePath.split('/')) : null;
     const available = resolvedPath ? await worldDirHasLevelDat(resolvedPath) : false;
-    return { ...record, resolvedPath, sourceAvailable: dir !== null, available, sourceLabel: label };
+    const sourceRunning = record.sourceKind === 'profile' ? this.gameLauncher.isRunning(record.sourceId) : this.serverRunner.isRunning(record.sourceId);
+    const seed = record.seed !== undefined ? record.seed : available && resolvedPath ? (await readLevelDatInfo(resolvedPath)).seed : null;
+    return { ...record, resolvedPath, sourceAvailable, available, sourceLabel: label, sourceRunning, seed };
   }
 
   private async findWorldRecord(ref: string): Promise<WorldRecord> {
@@ -1565,6 +1583,7 @@ export class LauncherContext {
         const full = path.join(savesDir, entry.name);
         if (!(await worldDirHasLevelDat(full))) continue;
         const relativePath = `saves/${entry.name}`;
+        const levelInfo = await readLevelDatInfo(full);
         records.push({
           formatVersion: 1,
           id: worldRecordId('profile', profile.id, relativePath),
@@ -1576,6 +1595,7 @@ export class LauncherContext {
           folderName: entry.name,
           mcVersion: profile.minecraft,
           loaderType: profile.loader.type,
+          seed: levelInfo.seed,
           scannedAt,
           lastPath: full,
         });
@@ -1586,6 +1606,7 @@ export class LauncherContext {
       const levelName = sanitizeWorldFolderName(server.levelName || 'world');
       const full = path.join(server.dir, levelName);
       if (!(await worldDirHasLevelDat(full))) continue;
+      const levelInfo = await readLevelDatInfo(full);
       records.push({
         formatVersion: 1,
         id: worldRecordId('server', server.id, levelName),
@@ -1597,6 +1618,7 @@ export class LauncherContext {
         folderName: levelName,
         mcVersion: server.minecraft,
         loaderType: server.type,
+        seed: levelInfo.seed,
         scannedAt,
         lastPath: full,
       });
@@ -1642,14 +1664,14 @@ export class LauncherContext {
     }
   }
 
-  private async copyWorldFromRecord(
-    record: WorldRecord,
-    view: WorldView,
+  private async copyWorldFolder(
+    src: string,
+    worldName: string,
     dest: string,
     targetLabel: string,
-    options?: WorldImportOptions,
-  ): Promise<WorldImportResult> {
-    const src = view.resolvedPath!;
+    options: WorldImportOptions | undefined,
+    verb = '复制世界',
+  ): Promise<{ targetPath: string; files: number; bytes: number; links: number }> {
     const norm = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
     if (norm(src) === norm(dest)) {
       throw new LauncherError('来源世界与目标位置相同，无需导入', {
@@ -1677,7 +1699,7 @@ export class LauncherContext {
     options?.onProgress?.({
       jobId: options.jobId,
       phase: 'world',
-      label: `正在复制世界「${record.name}」→ ${targetLabel}…`,
+      label: `正在${verb}「${worldName}」→ ${targetLabel}…`,
       bytesDone: 0,
     });
     const copied = await copyDirectory(src, dest, {
@@ -1686,7 +1708,7 @@ export class LauncherContext {
         options?.onProgress?.({
           jobId: options.jobId,
           phase: 'world',
-          label: `复制世界「${record.name}」→ ${targetLabel}（已复制 ${p.files} 个文件，${(p.bytes / 1048576).toFixed(1)} MB）`,
+          label: `${verb}「${worldName}」→ ${targetLabel}（已复制 ${p.files} 个文件，${(p.bytes / 1048576).toFixed(1)} MB）`,
           bytesDone: p.bytes,
         });
       },
@@ -1694,20 +1716,24 @@ export class LauncherContext {
     options?.onProgress?.({
       jobId: options.jobId,
       phase: 'done',
-      label: `世界「${record.name}」已复制到 ${targetLabel}：${dest}（${copied.files} 个文件，${(copied.bytes / 1048576).toFixed(1)} MB）`,
+      label: `世界「${worldName}」已${verb}到 ${targetLabel}：${dest}（${copied.files} 个文件，${(copied.bytes / 1048576).toFixed(1)} MB）`,
       done: 1,
       total: 1,
       bytesDone: copied.bytes,
     });
-    return {
-      worldId: record.id,
-      worldName: record.name,
-      sourcePath: src,
-      targetPath: dest,
-      files: copied.files,
-      bytes: copied.bytes,
-      links: copied.links,
-    };
+    return { targetPath: dest, files: copied.files, bytes: copied.bytes, links: copied.links };
+  }
+
+  private async copyWorldFromRecord(
+    record: WorldRecord,
+    view: WorldView,
+    dest: string,
+    targetLabel: string,
+    options?: WorldImportOptions,
+  ): Promise<WorldImportResult> {
+    const src = view.resolvedPath!;
+    const copied = await this.copyWorldFolder(src, record.name, dest, targetLabel, options, '复制世界');
+    return { worldId: record.id, worldName: record.name, sourcePath: src, ...copied };
   }
 
   /** 从资源库世界记录导入/复制到指定 Profile 的 saves/<name>（资源库本身不保存世界文件） */
@@ -1755,6 +1781,187 @@ export class LauncherContext {
     const levelFolder = sanitizeWorldFolderName(server.levelName || 'world');
     const dest = path.join(server.dir, levelFolder);
     return this.copyWorldFromRecord(record, view, dest, `服务端「${server.name}」`, options);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 世界备份（实际副本保存在资源库 world-backups/<id>/world；标注种子、体积等）
+  // ---------------------------------------------------------------------------
+
+  private async resolveWorldBackupView(record: WorldBackupRecord): Promise<WorldBackupView> {
+    const backupPath = this.worldBackupStore.backupWorldDir(record.id);
+    const available = await worldDirHasLevelDat(backupPath);
+    return { ...record, backupPath, available };
+  }
+
+  private async findWorldBackup(ref: string): Promise<WorldBackupRecord> {
+    const index = await this.worldBackupStore.load();
+    const lower = ref.trim().toLowerCase();
+    const exact = index.backups.find((b) => b.id.toLowerCase() === lower);
+    if (exact) return exact;
+    const matches = index.backups.filter((b) => b.id.toLowerCase().startsWith(lower));
+    if (matches.length === 1) return matches[0]!;
+    if (matches.length === 0) {
+      throw new LauncherError(`资源库中没有找到世界备份：${ref}`, {
+        code: 'WORLD_BACKUP_NOT_FOUND',
+        suggestion: '请刷新世界备份列表（lumen world backups）后重试。',
+      });
+    }
+    throw new LauncherError(`世界备份 ID 前缀「${ref}」匹配到多个备份，请输入更长的前缀或完整 ID`, {
+      code: 'WORLD_BACKUP_AMBIGUOUS',
+      suggestion: '使用 lumen world backups 查看完整的备份 ID。',
+    });
+  }
+
+  /** 列出资源库中的世界备份（含备份路径、可用性、种子、体积、文件数等） */
+  async listWorldBackups(): Promise<WorldBackupView[]> {
+    const index = await this.worldBackupStore.load();
+    const views: WorldBackupView[] = [];
+    for (const record of index.backups) views.push(await this.resolveWorldBackupView(record));
+    views.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return views;
+  }
+
+  /**
+   * 备份世界到资源库（复制整个世界文件夹到 <libraryRoot>/world-backups/<id>/world）。
+   * 若来源配置/服务端正在运行，默认拒绝并提示风险；用户确认风险后可用 allowRunning=true 强制备份。
+   * 备份记录标注种子（读取 level.dat）、体积、文件数、创建时间、来源与是否强制备份运行中的世界。
+   */
+  async createWorldBackup(worldId: string, options?: WorldBackupOptions): Promise<WorldBackupView> {
+    const record = await this.findWorldRecord(worldId);
+    const view = await this.resolveWorldView(record);
+    if (!view.available || !view.resolvedPath) {
+      throw new LauncherError(`世界「${record.name}」的来源不可用或缺少 level.dat`, {
+        code: 'WORLD_SOURCE_MISSING',
+        suggestion: `请确认${view.sourceLabel}的世界目录仍然存在且包含 level.dat，然后重新运行“扫描世界”。`,
+      });
+    }
+    const running = view.sourceRunning;
+    if (running && !options?.allowRunning) {
+      throw new LauncherError(`来源${view.sourceLabel}正在运行中，无法安全备份世界「${record.name}」`, {
+        code: 'WORLD_SOURCE_RUNNING',
+        suggestion:
+          '运行中的世界可能仍在写入，备份可能不完整或损坏。建议先关闭来源配置的游戏或服务端再备份；如确实要强制备份，请确认风险后重试（界面中勾选风险确认 / CLI 加 --force-running）。',
+      });
+    }
+    let id = generateWorldBackupId();
+    for (let i = 0; i < 5; i += 1) {
+      const exists = await fsp
+        .access(this.worldBackupStore.backupDir(id))
+        .then(() => true)
+        .catch(() => false);
+      if (!exists) break;
+      id = generateWorldBackupId();
+    }
+    const backupWorldDir = this.worldBackupStore.backupWorldDir(id);
+    await fsp.mkdir(path.dirname(backupWorldDir), { recursive: true });
+    options?.onProgress?.({
+      jobId: options.jobId,
+      phase: 'world',
+      label: `正在备份世界「${record.name}」到资源库${running ? '（来源正在运行，强制备份）' : ''}…`,
+      bytesDone: 0,
+    });
+    let copied: { files: number; bytes: number; links: number };
+    try {
+      copied = await copyDirectory(view.resolvedPath, backupWorldDir, {
+        signal: options?.signal,
+        onProgress: (p) => {
+          options?.onProgress?.({
+            jobId: options.jobId,
+            phase: 'world',
+            label: `备份世界「${record.name}」到资源库（已复制 ${p.files} 个文件，${(p.bytes / 1048576).toFixed(1)} MB）`,
+            bytesDone: p.bytes,
+          });
+        },
+      });
+    } catch (error) {
+      await fsp.rm(this.worldBackupStore.backupDir(id), { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+    const levelInfo = await readLevelDatInfo(backupWorldDir);
+    const createdAt = new Date().toISOString();
+    const backup: WorldBackupRecord = {
+      formatVersion: 1,
+      id,
+      name: record.name,
+      sourceKind: record.sourceKind,
+      sourceId: record.sourceId,
+      ...(record.sourceName ? { sourceName: record.sourceName } : {}),
+      worldId: record.id,
+      sourcePath: view.resolvedPath,
+      backupSubPath: 'world',
+      createdAt,
+      seed: levelInfo.seed,
+      sizeBytes: copied.bytes,
+      files: copied.files,
+      ...(record.mcVersion ? { mcVersion: record.mcVersion } : {}),
+      ...(record.loaderType ? { loaderType: record.loaderType } : {}),
+      ...(running ? { forcedWhileRunning: true } : {}),
+    };
+    await this.worldBackupStore.add(backup);
+    options?.onProgress?.({
+      jobId: options.jobId,
+      phase: 'done',
+      label: `已备份世界「${record.name}」到资源库：${id}（${(copied.bytes / 1048576).toFixed(1)} MB，${copied.files} 个文件，种子 ${levelInfo.seed ?? '未知'}${running ? '，强制备份运行中的世界' : ''}）`,
+      done: 1,
+      total: 1,
+      bytesDone: copied.bytes,
+    });
+    return { ...backup, backupPath: backupWorldDir, available: true };
+  }
+
+  /** 删除一个世界备份（只删除资源库中的备份副本与记录，不影响原始世界） */
+  async deleteWorldBackup(ref: string): Promise<{ removed: WorldBackupRecord }> {
+    const record = await this.findWorldBackup(ref);
+    await fsp.rm(this.worldBackupStore.backupDir(record.id), { recursive: true, force: true });
+    const removed = await this.worldBackupStore.remove(record.id);
+    return { removed: removed ?? record };
+  }
+
+  /** 把世界备份恢复/复制到指定 Profile 的 saves/<name> */
+  async restoreWorldBackupToProfile(backupId: string, profileId: string, options?: WorldImportOptions): Promise<WorldImportResult> {
+    const backup = await this.findWorldBackup(backupId);
+    const view = await this.resolveWorldBackupView(backup);
+    if (!view.available) {
+      throw new LauncherError(`世界备份「${backup.name}」的文件缺失或损坏`, {
+        code: 'WORLD_BACKUP_MISSING',
+        suggestion: '资源库中的备份目录可能已被手动删除；请选择其它备份或重新备份世界。',
+      });
+    }
+    const profile = await this.profiles.get(profileId);
+    if (this.gameLauncher.isRunning(profileId)) {
+      throw new LauncherError('目标配置的游戏正在运行中，无法恢复世界备份', {
+        code: 'GAME_RUNNING',
+        suggestion: '请先关闭正在运行的游戏，再恢复世界备份。',
+      });
+    }
+    const folderName = sanitizeWorldFolderName(options?.targetName?.trim() || backup.name || 'world');
+    const savesDir = path.join(this.installer.layout(profile).root, 'saves');
+    const dest = path.join(savesDir, folderName);
+    const copied = await this.copyWorldFolder(view.backupPath, backup.name, dest, `配置「${profile.name}」（恢复备份 ${backup.id}）`, options, '恢复备份');
+    return { worldId: backup.id, worldName: backup.name, sourcePath: view.backupPath, ...copied };
+  }
+
+  /** 把世界备份恢复/复制到服务端主世界目录（level-name） */
+  async restoreWorldBackupToServer(backupId: string, serverId: string, options?: WorldImportOptions): Promise<WorldImportResult> {
+    const backup = await this.findWorldBackup(backupId);
+    const view = await this.resolveWorldBackupView(backup);
+    if (!view.available) {
+      throw new LauncherError(`世界备份「${backup.name}」的文件缺失或损坏`, {
+        code: 'WORLD_BACKUP_MISSING',
+        suggestion: '资源库中的备份目录可能已被手动删除；请选择其它备份或重新备份世界。',
+      });
+    }
+    const server = await this.servers.get(serverId);
+    if (this.serverRunner.isRunning(serverId)) {
+      throw new LauncherError('目标服务端正在运行中，无法恢复世界备份', {
+        code: 'SERVER_RUNNING',
+        suggestion: '请先停止该服务端，再恢复世界备份（避免覆盖正在写入的世界存档）。',
+      });
+    }
+    const levelFolder = sanitizeWorldFolderName(server.levelName || 'world');
+    const dest = path.join(server.dir, levelFolder);
+    const copied = await this.copyWorldFolder(view.backupPath, backup.name, dest, `服务端「${server.name}」（恢复备份 ${backup.id}）`, options, '恢复备份');
+    return { worldId: backup.id, worldName: backup.name, sourcePath: view.backupPath, ...copied };
   }
 
   /** 把内部错误转为 UI 友好的结构 */

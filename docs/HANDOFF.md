@@ -1,7 +1,44 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-24，版本 v0.6.1，分支 master）**
-> 新会话请先读下方“v0.6.1 交接”（修复导入服务端适用侧未知、逐模组保留滑块），再按需阅读 v0.6.0 / v0.5.0 / v0.4.0 / v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-24，版本 v0.7.0，分支 master）**
+> 新会话请先读下方“v0.7.0 交接”（世界并入资源库类型下拉框、世界备份/种子/体积/运行中确认），再按需阅读 v0.6.1 / v0.6.0 / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.7.0 交接（2026-12-24：世界并入资源库类型下拉框 + 世界备份）
+
+### 本轮完成内容（均已通过类型检查、157 个测试、构建与 E2E）
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 世界并入类型下拉框 | 资源库页 `kindFilter` 新增 `world`（下拉项“世界”）；选中后主卡片内渲染 `WorldsPanel`，不再有底部独立世界卡片；搜索框复用过滤世界/备份；隐藏对象专属筛选项；世界记录表新增“种子”列与“来源运行中”徽标 | `LibraryPage.tsx`、`WorldsSection.tsx`、`styles.css` |
+| 种子解析 | `library/worldNbt.ts`：`parseLevelDat`/`readLevelDatInfo`，支持 gzip/原始 NBT、`Data.Seed` 与 `Data.WorldGenSettings.seed`、BigInt 种子转字符串、`LevelName`/`Version.Name`，失败返回 `seed:null`；`scanWorlds` 持久化 `seed`；`WorldView` 新增 `seed`、`sourceRunning`（缺失 seed 时即时读取） | `core/src/library/worldNbt.ts`、`worlds.ts`、`context.ts` |
+| 世界备份（资源库保存副本） | `WorldBackupStore`：`<libraryRoot>/world-backups/<id>/world/` + `world-backups/index.json`；`context.createWorldBackup(worldId,{allowRunning?})` 复制世界并记录种子、体积 `sizeBytes`、文件数 `files`、创建时间、来源、MC/加载器、`forcedWhileRunning`；来源运行中默认抛 `WORLD_SOURCE_RUNNING` 并说明风险，`allowRunning:true` 才强制备份；`listWorldBackups`、`deleteWorldBackup`（只删备份副本与记录）、`restoreWorldBackupToProfile`/`restoreWorldBackupToServer`（复用目标存在/`overwrite`/同位置/运行中拒绝与进度） | `worlds.ts`、`context.ts` |
+| 桌面端 UI | 世界行新增“备份…”：弹窗显示来源、种子、目录与备份位置；来源运行中显示风险提示横幅 + 必勾选确认，按钮变“强制备份（来源运行中）”；完成后 toast 标注种子/体积/文件数；新增“资源库中的世界备份”表格（名称/ID/MC/加载器、来源+“运行中强制备份”徽标、种子、体积+文件数、创建时间、恢复到配置/服务端、删除备份二次确认）；导入/恢复弹窗支持世界记录与备份两种来源 | `WorldsSection.tsx`（导出 `WorldsPanel`）、`LibraryPage.tsx`、`main.ts`、`shared/api.ts`、`styles.css` |
+| CLI | `world backup <ID> [--force-running]`（输出关联/种子/体积/文件数/位置与强制备份提示）、`world backups`、`world restore <备份ID> <profileId> [--name] [--overwrite]`、`world restore-server <备份ID> <serverId> [--overwrite]`、`world delete-backup <备份ID>`；`world scan/list` 显示种子与来源运行中 | `packages/cli/src/cli.ts` |
+| 版本与文档 | 版本 **0.7.0**；`CHANGELOG.md` [0.7.0]；`docs/PITFALLS.md` #33–#35；`docs/AGENTS.md`、`docs/HANDOFF.md`、`README.md`、`docs/APP_REVIEW.md`、`archive/README.md` 更新 | 根配置、`docs/*`、`archive/README.md` |
+
+### 本轮验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 157 个测试全部通过**（新增 `packages/core/test/world-backup.test.ts` 7 个：NBT 种子解析（Data.Seed 大整数、WorldGenSettings.seed 负数、LevelName/Version、损坏/缺失）、扫描记录种子、备份副本落盘与索引元数据、运行中默认拒绝与 `allowRunning` 强制标记、备份恢复配置/服务端与覆盖/运行中拒绝、删除备份不影响原始世界）。原 150 个测试通过。
+- 桌面端 `pnpm e2e`（全新临时目录）通过：断言类型下拉包含 `world` 选项，选择后显示 `worlds-panel`、`worlds-scan-btn` 与 `world-backups-section`，截图 `smoke-19-library-worlds-tab.png`；其余既有步骤通过。
+- **真实 CLI 验证（`.dev-data`，未触碰真实用户数据目录）**：生成带合法 NBT `level.dat`（Seed=9876543210123456）的测试世界 → `world scan` 显示种子且只记录路径；`world backup` 在 `.dev-data/library/world-backups/wb_20261224024101_3a72/world/` 创建真实副本并输出种子/体积/文件数/来源/位置；`world backups` 列出；`world restore <备份ID> forge-1-21-test --name RestoredBackupWorld` 成功恢复 level.dat + region；`world delete-backup` 删除副本与记录。验证后已清理测试世界、恢复副本、世界记录与 `world-backups` 目录。
+- 运行中提示/强制备份由单元测试模拟 `gameLauncher.isRunning` / `serverRunner.isRunning` 验证；未在真实运行中的服务端上执行强制备份（风险行为）。
+
+### 已知限制（v0.7.0）
+
+- 备份为完整未压缩副本（占用≈世界目录大小）；无增量/差异备份、自动定时备份、数量上限或压缩；删除备份不可恢复（有二次确认）。
+- 种子读取依赖 `level.dat` 的 `Data.Seed` 或 `Data.WorldGenSettings.seed`；模组/加载器未写入时显示“未知”。路径引用世界只读种子不统计体积；备份才有体积与文件数。
+- `world-backups/` 属于资源库目录但不属于 CAS 对象索引：不计入资源库统计中的对象总数/占用空间/引用计数，也不受“重建索引”管理（不会被删除）；资源库目录迁移会一并复制。
+- 来源是否运行中仅能感知当前启动器托管的进程（外部启动的游戏/服务端不会被识别）；强制备份不保证存档一致性。
+- 其余限制沿用 v0.6.x（服务端由启动器托管、控制台只读、资源包不导入服务端、Forge/NeoForge 真实 GUI 启动待确认等）。**本轮未 push 到 GitHub**（仅本地提交）。
+
+### 下一步建议
+
+1. 备份压缩（zip 流式写入）与保留策略（最近 N 份/手动清理）、备份时校验 `level.dat` 读取；恢复前显示备份种子/体积二次确认。
+2. 世界记录直接显示体积（可选按需统计按钮，不默认遍历大目录）；备份列表可按世界名分组/筛选。
+3. 外部进程运行检测（端口/进程探测）以支持识别外部启动的游戏/服务端；备份/恢复的 E2E 完整流程（可注入测试世界与 NBT）。
+4. 延续 v0.6.x：服务端控制台输入/强制停止按钮、Forge/NeoForge GUI 启动验证等。
+
+---
 
 ## v0.6.1 交接（2026-12-24：修复导入服务端对话框适用侧全“未知” + 逐模组保留“是-否”滑块）
 

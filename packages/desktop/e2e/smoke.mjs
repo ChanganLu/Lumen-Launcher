@@ -276,10 +276,20 @@ try {
     await window.click('[data-testid="nav-library"]');
     await window.waitForSelector('[data-testid="rebuild-index-btn"]');
     if (!(await window.$('[data-testid="library-import-btn"]'))) throw new Error('资源库页缺少“导入本地文件到资源库”按钮');
-    if (!(await window.$('[data-testid="worlds-card"]'))) throw new Error('资源库页缺少世界管理区域');
+    const kindFilterHasWorld = await window.evaluate(() => {
+      const sel = document.querySelector('[data-testid="library-kind-filter"]');
+      return Boolean(sel && Array.from(sel.options).some((opt) => opt.value === 'world'));
+    });
+    if (!kindFilterHasWorld) throw new Error('资源库类型下拉框缺少“世界”选项');
     await window.click('[data-testid="rebuild-index-btn"]');
     await window.waitForTimeout(1200);
     await shot(window, 'library-empty');
+    await window.selectOption('[data-testid="library-kind-filter"]', 'world');
+    await window.waitForSelector('[data-testid="worlds-panel"]');
+    await window.waitForSelector('[data-testid="worlds-scan-btn"]');
+    await window.waitForSelector('[data-testid="world-backups-section"]');
+    await window.waitForTimeout(300);
+    await shot(window, 'library-worlds-tab');
 
     // 8. 更改资源库目录（迁移）与恢复默认 —— 原生文件夹选择框无法自动化，这里直接调用同一 IPC 验证逻辑
     const movedLib = path.join(tempRoot, 'library-moved');

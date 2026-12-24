@@ -1,16 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { JobProgress, ServerDetails, WorldImportResult, WorldView } from '../../shared/api';
+import type { JobProgress, ServerDetails, WorldBackupView, WorldImportResult, WorldView } from '../../shared/api';
 import type { Profile } from '@lumen/core';
-import { call, formatBytes, formatTime, loaderTypeLabel, newJobId } from '../lib';
-import { Badge, Modal, ProgressBar, Spinner, useToast } from '../ui';
+import { ApiError, call, formatBytes, formatTime, loaderTypeLabel, newJobId } from '../lib';
+import { Badge, ConfirmDialog, Modal, ProgressBar, Spinner, useToast } from '../ui';
 
-export function WorldsSection({ progressMap }: { progressMap: Record<string, JobProgress> }) {
+interface ImportSource {
+  kind: 'world' | 'backup';
+  id: string;
+  name: string;
+  sourceLabel: string;
+  sourcePath: string;
+}
+
+export function WorldsPanel({ progressMap, query }: { progressMap: Record<string, JobProgress>; query: string }) {
   const toast = useToast();
   const [worlds, setWorlds] = useState<WorldView[] | null>(null);
+  const [backups, setBackups] = useState<WorldBackupView[] | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [importDialog, setImportDialog] = useState<{ world: WorldView; targetKind: 'profile' | 'server' } | null>(null);
+  const [importDialog, setImportDialog] = useState<{ source: ImportSource; targetKind: 'profile' | 'server' } | null>(null);
+  const [backupTarget, setBackupTarget] = useState<WorldView | null>(null);
+  const [deleteBackupTarget, setDeleteBackupTarget] = useState<WorldBackupView | null>(null);
+  const [deletingBackup, setDeletingBackup] = useState(false);
 
-  const load = useCallback(async () => {
+  const reloadWorlds = useCallback(async () => {
     try {
       setWorlds(await call<WorldView[]>('worlds.list'));
     } catch (error) {
@@ -19,9 +31,19 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
     }
   }, [toast]);
 
+  const reloadBackups = useCallback(async () => {
+    try {
+      setBackups(await call<WorldBackupView[]>('worlds.backups'));
+    } catch (error) {
+      toast.error(error, '读取世界备份失败');
+      setBackups([]);
+    }
+  }, [toast]);
+
   useEffect(() => {
-    void load();
-  }, [load]);
+    void reloadWorlds();
+    void reloadBackups();
+  }, [reloadWorlds, reloadBackups]);
 
   const scan = async () => {
     setScanning(true);
@@ -40,45 +62,88 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
     try {
       await call('worlds.remove', { id: world.id });
       toast.info(`已移除世界记录「${world.name}」；世界文件未被删除。`);
-      await load();
+      await reloadWorlds();
     } catch (error) {
       toast.error(error, '移除世界记录失败');
     }
   };
 
+  const confirmDeleteBackup = async () => {
+    if (!deleteBackupTarget) return;
+    setDeletingBackup(true);
+    const target = deleteBackupTarget;
+    try {
+      await call('worlds.deleteBackup', { id: target.id });
+      toast.success(`已删除世界备份「${target.name}」（${target.id}）；原始世界不受影响。`);
+      setDeleteBackupTarget(null);
+      await reloadBackups();
+    } catch (error) {
+      toast.error(error, '删除世界备份失败');
+    } finally {
+      setDeletingBackup(false);
+    }
+  };
+
+  const q = query.trim().toLowerCase();
+  const filteredWorlds = (worlds ?? []).filter((w) => {
+    if (!q) return true;
+    return `${w.name} ${w.id} ${w.sourceLabel} ${w.sourceId} ${w.seed ?? ''} ${w.mcVersion ?? ''} ${w.resolvedPath ?? w.lastPath ?? ''}`.toLowerCase().includes(q);
+  });
+  const filteredBackups = (backups ?? []).filter((b) => {
+    if (!q) return true;
+    return `${b.name} ${b.id} ${b.sourceId} ${b.sourceName ?? ''} ${b.seed ?? ''} ${b.mcVersion ?? ''} ${b.sourcePath}`.toLowerCase().includes(q);
+  });
+  const backupTotalBytes = (backups ?? []).reduce((sum, b) => sum + b.sizeBytes, 0);
+
+  const worldSource = (world: WorldView): ImportSource => ({
+    kind: 'world',
+    id: world.id,
+    name: world.name,
+    sourceLabel: world.sourceLabel,
+    sourcePath: world.resolvedPath ?? world.lastPath ?? '（来源不可用）',
+  });
+  const backupSource = (backup: WorldBackupView): ImportSource => ({
+    kind: 'backup',
+    id: backup.id,
+    name: backup.name,
+    sourceLabel: `资源库备份 ${backup.id}（来源：${backup.sourceKind === 'server' ? '服务端' : '配置'} ${backup.sourceName ?? backup.sourceId}）`,
+    sourcePath: backup.backupPath,
+  });
+
   return (
-    <div className="card" data-testid="worlds-card">
-      <div className="card-head">
-        <div>
-          <div className="card-title">世界（路径引用）</div>
-          <div className="card-sub">
-            资源库只扫描并记录世界目录的路径与来源（配置实例 saves/&lt;世界&gt; 或服务端主世界目录），<strong>不把大体积世界文件复制进资源库</strong>；需要传递时由目标配置或服务端发起复制（可在单人游戏端 / 服务端之间迁移）。
-          </div>
+    <div data-testid="worlds-panel">
+      <div className="worlds-toolbar">
+        <div className="muted small">
+          世界在资源库中按<strong>路径引用</strong>记录（扫描不复制大文件夹）；点击“备份”会把世界副本实际保存到资源库 <span className="mono">world-backups/</span> 并记录种子、体积等；导入/恢复时由目标配置或服务端发起复制。
         </div>
         <button className="btn btn-small btn-primary" onClick={() => void scan()} disabled={scanning} data-testid="worlds-scan-btn">
           {scanning ? '扫描中…' : '扫描配置与服务端世界'}
         </button>
       </div>
+
       {worlds === null ? (
         <Spinner label="读取世界记录…" />
       ) : worlds.length === 0 ? (
         <div className="muted small">
-          还没有世界记录。点击“扫描配置与服务端世界”，启动器会查找各配置实例的 <span className="mono">saves/</span> 目录与服务端主世界目录（包含 level.dat），只记录路径引用。
+          还没有世界记录。点击“扫描配置与服务端世界”，启动器会查找各配置实例的 <span className="mono">saves/</span> 目录与服务端主世界目录（包含 level.dat），只记录路径引用与种子，不复制世界文件。
         </div>
+      ) : filteredWorlds.length === 0 ? (
+        <div className="muted small">没有匹配搜索条件的“世界记录”。</div>
       ) : (
         <div className="table-wrap">
           <table className="table" data-testid="worlds-table">
             <thead>
               <tr>
                 <th>世界</th>
-                <th style={{ width: 190 }}>来源</th>
-                <th style={{ width: 110 }}>状态</th>
+                <th style={{ width: 185 }}>来源</th>
+                <th style={{ width: 100 }}>状态</th>
+                <th style={{ width: 120 }}>种子</th>
                 <th>路径</th>
-                <th style={{ width: 260 }}>操作</th>
+                <th style={{ width: 300 }}>操作</th>
               </tr>
             </thead>
             <tbody>
-              {worlds.map((world) => (
+              {filteredWorlds.map((world) => (
                 <tr key={world.id} data-testid={`world-row-${world.id}`}>
                   <td>
                     <div className="table-title">{world.name}</div>
@@ -92,8 +157,20 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
                   <td>
                     <Badge tone={world.sourceKind === 'server' ? 'purple' : 'blue'}>{world.sourceKind === 'server' ? '服务端' : '配置'}</Badge>{' '}
                     <span className="small">{world.sourceLabel}</span>
+                    {world.sourceRunning ? (
+                      <div>
+                        <Badge tone="amber" title="来源正在运行：备份默认拒绝，需确认风险后强制备份；导入/复制也会被拒绝">
+                          来源运行中
+                        </Badge>
+                      </div>
+                    ) : null}
                   </td>
                   <td>{world.available ? <Badge tone="green">可用</Badge> : <Badge tone="amber" title="来源不存在或目录内缺少 level.dat">不可用</Badge>}</td>
+                  <td>
+                    <span className="mono small world-seed" title="从 level.dat 读取的世界种子">
+                      {world.seed ?? '未知'}
+                    </span>
+                  </td>
                   <td>
                     <div className="mono small world-path" title={world.resolvedPath ?? world.lastPath ?? ''}>
                       {world.resolvedPath ?? world.lastPath ?? '（来源不存在）'}
@@ -104,7 +181,7 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
                       <button
                         className="btn btn-small"
                         disabled={!world.available}
-                        onClick={() => setImportDialog({ world, targetKind: 'profile' })}
+                        onClick={() => setImportDialog({ source: worldSource(world), targetKind: 'profile' })}
                         data-testid={`world-import-profile-${world.id}`}
                       >
                         导入到配置…
@@ -112,12 +189,21 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
                       <button
                         className="btn btn-small"
                         disabled={!world.available}
-                        onClick={() => setImportDialog({ world, targetKind: 'server' })}
+                        onClick={() => setImportDialog({ source: worldSource(world), targetKind: 'server' })}
                         data-testid={`world-import-server-${world.id}`}
                       >
                         导入到服务端…
                       </button>
-                      <button className="btn btn-small btn-ghost-danger" onClick={() => void removeRecord(world)} title="只移除世界记录，不删除任何世界文件">
+                      <button
+                        className={`btn btn-small ${world.sourceRunning ? 'btn-ghost-danger' : 'btn-primary'}`}
+                        disabled={!world.available}
+                        onClick={() => setBackupTarget(world)}
+                        data-testid={`world-backup-${world.id}`}
+                        title={world.sourceRunning ? '来源正在运行中：点击后将提示风险并需强制确认' : '把世界复制备份到资源库（world-backups/），记录种子与体积'}
+                      >
+                        备份…
+                      </button>
+                      <button className="btn btn-small btn-ghost-danger" onClick={() => void removeRecord(world)} title="只移除世界路径记录，不删除任何世界文件或备份">
                         移除记录
                       </button>
                     </div>
@@ -128,31 +214,270 @@ export function WorldsSection({ progressMap }: { progressMap: Record<string, Job
           </table>
         </div>
       )}
+
+      <div className="backup-section" data-testid="world-backups-section">
+        <div className="worlds-toolbar">
+          <div>
+            <strong>资源库中的世界备份</strong>{' '}
+            <span className="muted small">
+              {backups === null ? '' : `（${backups.length} 个，共 ${formatBytes(backupTotalBytes)}）`}备份副本实际保存在资源库 <span className="mono">world-backups/&lt;备份ID&gt;/world</span>；可恢复到任意配置或服务端，删除备份不影响原始世界。
+            </span>
+          </div>
+        </div>
+        {backups === null ? (
+          <Spinner label="读取世界备份…" />
+        ) : backups.length === 0 ? (
+          <div className="muted small">还没有世界备份。在上方世界记录行点击“备份…”即可把世界副本保存到资源库。</div>
+        ) : filteredBackups.length === 0 ? (
+          <div className="muted small">没有匹配搜索条件的“世界备份”。</div>
+        ) : (
+          <div className="table-wrap">
+            <table className="table" data-testid="world-backups-table">
+              <thead>
+                <tr>
+                  <th>备份</th>
+                  <th style={{ width: 200 }}>来源</th>
+                  <th style={{ width: 130 }}>种子</th>
+                  <th style={{ width: 110 }}>体积</th>
+                  <th style={{ width: 150 }}>创建时间</th>
+                  <th style={{ width: 270 }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredBackups.map((backup) => (
+                  <tr key={backup.id} data-testid={`world-backup-row-${backup.id}`}>
+                    <td>
+                      <div className="table-title">{backup.name}</div>
+                      <div className="table-sub">
+                        <span className="mono">{backup.id}</span>
+                        {backup.mcVersion ? ` · MC ${backup.mcVersion}` : ''}
+                        {backup.loaderType ? ` · ${loaderTypeLabel(backup.loaderType)}` : ''}
+                        {backup.available ? '' : ' · 备份文件缺失'}
+                      </div>
+                    </td>
+                    <td>
+                      <Badge tone={backup.sourceKind === 'server' ? 'purple' : 'blue'}>{backup.sourceKind === 'server' ? '服务端' : '配置'}</Badge>{' '}
+                      <span className="small">{backup.sourceName ?? backup.sourceId}</span>
+                      {backup.forcedWhileRunning ? (
+                        <div>
+                          <Badge tone="amber" title="备份时来源正在运行，副本可能包含写入中的不完整数据">运行中强制备份</Badge>
+                        </div>
+                      ) : null}
+                    </td>
+                    <td>
+                      <span className="mono small world-seed" title="备份中的 level.dat 种子">
+                        {backup.seed ?? '未知'}
+                      </span>
+                    </td>
+                    <td>
+                      {formatBytes(backup.sizeBytes)}
+                      <div className="table-sub">{backup.files} 个文件</div>
+                    </td>
+                    <td>{formatTime(backup.createdAt)}</td>
+                    <td>
+                      <div className="inline-row">
+                        <button
+                          className="btn btn-small"
+                          disabled={!backup.available}
+                          onClick={() => setImportDialog({ source: backupSource(backup), targetKind: 'profile' })}
+                          data-testid={`world-backup-import-profile-${backup.id}`}
+                        >
+                          恢复到配置…
+                        </button>
+                        <button
+                          className="btn btn-small"
+                          disabled={!backup.available}
+                          onClick={() => setImportDialog({ source: backupSource(backup), targetKind: 'server' })}
+                          data-testid={`world-backup-import-server-${backup.id}`}
+                        >
+                          恢复到服务端…
+                        </button>
+                        <button
+                          className="btn btn-small btn-ghost-danger"
+                          onClick={() => setDeleteBackupTarget(backup)}
+                          data-testid={`world-backup-delete-${backup.id}`}
+                        >
+                          删除备份
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {backupTarget ? (
+        <WorldBackupDialog
+          world={backupTarget}
+          progressMap={progressMap}
+          onClose={() => setBackupTarget(null)}
+          onDone={async (backup) => {
+            setBackupTarget(null);
+            toast.success(
+              `已备份世界「${backup.name}」到资源库（种子 ${backup.seed ?? '未知'}，体积 ${formatBytes(backup.sizeBytes)}，${backup.files} 个文件${backup.forcedWhileRunning ? '，运行中强制备份' : ''}）`,
+            );
+            await reloadBackups();
+            await reloadWorlds();
+          }}
+        />
+      ) : null}
+
       {importDialog ? (
         <WorldImportDialog
-          world={importDialog.world}
+          source={importDialog.source}
           targetKind={importDialog.targetKind}
           progressMap={progressMap}
           onClose={() => setImportDialog(null)}
           onDone={async (result, targetLabel) => {
             setImportDialog(null);
-            toast.success(`已复制世界「${result.worldName}」到 ${targetLabel}：${result.targetPath}（${result.files} 个文件，${formatBytes(result.bytes)}）`);
-            await load();
+            const verb = importDialog.source.kind === 'backup' ? '恢复备份' : '复制世界';
+            toast.success(`已${verb}「${result.worldName}」到 ${targetLabel}：${result.targetPath}（${result.files} 个文件，${formatBytes(result.bytes)}）`);
+            await reloadWorlds();
           }}
+        />
+      ) : null}
+
+      {deleteBackupTarget ? (
+        <ConfirmDialog
+          title={`删除世界备份：${deleteBackupTarget.name}`}
+          cancelLabel="取消"
+          confirmLabel="确认删除备份"
+          danger
+          busy={deletingBackup}
+          onCancel={() => setDeleteBackupTarget(null)}
+          onConfirm={() => void confirmDeleteBackup()}
+          message={
+            <div className="form-grid">
+              <div className="banner banner-warn">
+                将从资源库永久删除该备份副本（种子 {deleteBackupTarget.seed ?? '未知'}，{formatBytes(deleteBackupTarget.sizeBytes)}）：
+                <div className="mono small">{deleteBackupTarget.backupPath}</div>
+              </div>
+              <div className="muted small">原始世界（配置实例或服务端目录）不受影响；此操作不可撤销。</div>
+            </div>
+          }
         />
       ) : null}
     </div>
   );
 }
 
-function WorldImportDialog({
+function WorldBackupDialog({
   world,
-  targetKind,
   progressMap,
   onClose,
   onDone,
 }: {
   world: WorldView;
+  progressMap: Record<string, JobProgress>;
+  onClose: () => void;
+  onDone: (backup: WorldBackupView) => Promise<void>;
+}) {
+  const toast = useToast();
+  const [runningWarning, setRunningWarning] = useState(world.sourceRunning);
+  const [forceChecked, setForceChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const progress = jobId ? progressMap[jobId] : null;
+
+  const submit = async () => {
+    if (runningWarning && !forceChecked) return;
+    const id = `world-backup-${newJobId()}`;
+    setJobId(id);
+    setBusy(true);
+    try {
+      const backup = await call<WorldBackupView>('worlds.backup', {
+        worldId: world.id,
+        allowRunning: runningWarning && forceChecked,
+        jobId: id,
+      });
+      await onDone(backup);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'WORLD_SOURCE_RUNNING') {
+        setRunningWarning(true);
+        setForceChecked(false);
+      }
+      toast.error(error, '备份世界失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`备份世界到资源库：${world.name}`}
+      width={620}
+      onClose={busy ? () => undefined : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            className={`btn ${runningWarning ? 'btn-danger' : 'btn-primary'}`}
+            onClick={() => void submit()}
+            disabled={busy || (runningWarning && !forceChecked)}
+            data-testid="world-backup-submit"
+          >
+            {busy ? '正在备份世界…' : runningWarning ? '强制备份（来源运行中）' : '开始备份'}
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid">
+        <div className="import-meta">
+          <div>
+            <span className="kv-label">来源</span> {world.sourceLabel}（{world.sourceKind === 'profile' ? '配置' : '服务端'} {world.sourceId}）
+            {world.mcVersion ? ` · MC ${world.mcVersion}` : ''}
+          </div>
+          <div>
+            <span className="kv-label">世界种子</span> <span className="mono">{world.seed ?? '未知（无法读取 level.dat）'}</span>
+          </div>
+          <div>
+            <span className="kv-label">世界目录</span> <span className="mono small">{world.resolvedPath ?? world.lastPath ?? '（不可用）'}</span>
+          </div>
+          <div>
+            <span className="kv-label">备份位置</span> 资源库 <span className="mono">world-backups/&lt;备份ID&gt;/world</span>（实际复制副本，体积与种子在完成时统计）
+          </div>
+        </div>
+        {runningWarning ? (
+          <>
+            <div className="banner banner-warn" data-testid="world-backup-running-warning">
+              <strong>来源{world.sourceLabel}正在运行中。</strong>
+              运行中的世界可能仍在写入，备份可能不完整或损坏（区域文件/会话锁不一致）。强烈建议先关闭该配置的游戏或服务端再备份。
+            </div>
+            <label className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={forceChecked}
+                onChange={(e) => setForceChecked(e.target.checked)}
+                disabled={busy}
+                data-testid="world-backup-force-checkbox"
+              />
+              <span>
+                我已了解风险：来源仍在运行，备份可能不完整/损坏，仍然要<strong>强制备份</strong>该世界到资源库。
+              </span>
+            </label>
+          </>
+        ) : (
+          <div className="muted small">将把整个世界文件夹复制到资源库，完成后会记录世界种子、体积、文件数与创建时间；备份可在“世界备份”列表中恢复到任意配置或服务端。</div>
+        )}
+        {progress ? <ProgressBar progress={progress} /> : null}
+      </div>
+    </Modal>
+  );
+}
+
+function WorldImportDialog({
+  source,
+  targetKind,
+  progressMap,
+  onClose,
+  onDone,
+}: {
+  source: ImportSource;
   targetKind: 'profile' | 'server';
   progressMap: Record<string, JobProgress>;
   onClose: () => void;
@@ -161,7 +486,7 @@ function WorldImportDialog({
   const toast = useToast();
   const [targets, setTargets] = useState<{ id: string; label: string }[] | null>(null);
   const [targetId, setTargetId] = useState('');
-  const [targetName, setTargetName] = useState(world.name);
+  const [targetName, setTargetName] = useState(source.name);
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -202,28 +527,44 @@ function WorldImportDialog({
     setJobId(id);
     setBusy(true);
     try {
-      const result =
-        targetKind === 'profile'
-          ? await call<WorldImportResult>('worlds.importProfile', {
-              worldId: world.id,
-              profileId: targetId,
-              targetName: targetName.trim() || world.name,
-              overwrite,
-              jobId: id,
-            })
-          : await call<WorldImportResult>('worlds.importServer', { worldId: world.id, serverId: targetId, overwrite, jobId: id });
+      let result: WorldImportResult;
+      if (source.kind === 'backup') {
+        result =
+          targetKind === 'profile'
+            ? await call<WorldImportResult>('worlds.restoreBackupProfile', {
+                backupId: source.id,
+                profileId: targetId,
+                targetName: targetName.trim() || source.name,
+                overwrite,
+                jobId: id,
+              })
+            : await call<WorldImportResult>('worlds.restoreBackupServer', { backupId: source.id, serverId: targetId, overwrite, jobId: id });
+      } else {
+        result =
+          targetKind === 'profile'
+            ? await call<WorldImportResult>('worlds.importProfile', {
+                worldId: source.id,
+                profileId: targetId,
+                targetName: targetName.trim() || source.name,
+                overwrite,
+                jobId: id,
+              })
+            : await call<WorldImportResult>('worlds.importServer', { worldId: source.id, serverId: targetId, overwrite, jobId: id });
+      }
       const targetLabel = targetKind === 'profile' ? `配置 ${targetId}` : `服务端 ${targetId}`;
       await onDone(result, targetLabel);
     } catch (error) {
-      toast.error(error, '导入世界失败');
+      toast.error(error, source.kind === 'backup' ? '恢复世界备份失败' : '导入世界失败');
     } finally {
       setBusy(false);
     }
   };
 
+  const isBackup = source.kind === 'backup';
+
   return (
     <Modal
-      title={`导入世界：${world.name}`}
+      title={`${isBackup ? '恢复世界备份' : '导入世界'}：${source.name}`}
       width={620}
       onClose={busy ? () => undefined : onClose}
       footer={
@@ -232,14 +573,14 @@ function WorldImportDialog({
             取消
           </button>
           <button className="btn btn-primary" onClick={() => void submit()} disabled={busy || !targetId} data-testid="world-import-submit">
-            {busy ? '正在复制世界…' : targetKind === 'profile' ? '复制到配置' : '复制到服务端'}
+            {busy ? (isBackup ? '正在恢复备份…' : '正在复制世界…') : targetKind === 'profile' ? (isBackup ? '恢复到配置' : '复制到配置') : isBackup ? '恢复到服务端' : '复制到服务端'}
           </button>
         </>
       }
     >
       <div className="form-grid">
         <div className="muted small">
-          来源：{world.sourceLabel} · <span className="mono">{world.resolvedPath ?? world.lastPath ?? '（不可用）'}</span>
+          来源：{source.sourceLabel} · <span className="mono">{source.sourcePath}</span>
         </div>
         {targets === null ? (
           <Spinner label="读取目标列表…" />
@@ -276,7 +617,10 @@ function WorldImportDialog({
           </>
         )}
         {progress ? <ProgressBar progress={progress} /> : null}
-        <div className="muted small">资源库只记录世界路径引用；点击复制后才由目标配置/服务端发起文件复制。正在运行的来源或目标游戏/服务端需先关闭。</div>
+        <div className="muted small">
+          {isBackup ? '备份副本保存在资源库中，恢复时由目标配置/服务端发起复制。' : '资源库只记录世界路径引用；点击复制后才由目标配置/服务端发起文件复制。'}
+          正在运行的来源或目标游戏/服务端需先关闭。
+        </div>
       </div>
     </Modal>
   );

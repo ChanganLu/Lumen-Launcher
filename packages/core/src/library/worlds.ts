@@ -24,6 +24,8 @@ export interface WorldRecord {
   folderName: string;
   mcVersion?: string;
   loaderType?: string;
+  /** 从 level.dat 读取的世界种子（字符串形式，支持 64 位整数；无法读取时为 null/undefined） */
+  seed?: string | null;
   scannedAt: string;
   /** 最近一次扫描/解析时的绝对路径（仅用于展示与排查；导入时按来源动态解析） */
   lastPath?: string;
@@ -41,6 +43,10 @@ export interface WorldView extends WorldRecord {
   /** 来源存在且世界目录包含 level.dat */
   available: boolean;
   sourceLabel: string;
+  /** 来源配置的游戏或来源服务端当前是否正在运行 */
+  sourceRunning: boolean;
+  /** 从 level.dat 解析的种子（record.seed 缺失时即时读取） */
+  seed?: string | null;
 }
 
 export interface WorldImportOptions {
@@ -143,6 +149,103 @@ export class WorldStore {
     const found = index.worlds.find((w) => w.id === id) ?? null;
     if (!found) return null;
     index.worlds = index.worlds.filter((w) => w.id !== id);
+    await this.save(index);
+    return found;
+  }
+}
+
+export interface WorldBackupRecord {
+  formatVersion: 1;
+  id: string;
+  /** 世界名（备份时的世界文件夹名/记录名） */
+  name: string;
+  sourceKind: WorldSourceKind;
+  sourceId: string;
+  sourceName?: string;
+  /** 来源在资源库世界记录中的 id（如有） */
+  worldId?: string;
+  /** 备份时来源世界的绝对路径（仅记录） */
+  sourcePath: string;
+  /** 备份目录中的相对子路径（固定为 world） */
+  backupSubPath: string;
+  createdAt: string;
+  /** 从 level.dat 读取的世界种子（字符串形式；读取失败为 null） */
+  seed?: string | null;
+  /** 备份体积（字节，由复制过程累计）与文件数 */
+  sizeBytes: number;
+  files: number;
+  mcVersion?: string;
+  loaderType?: string;
+  /** 来源正在运行且用户明确选择强制备份 */
+  forcedWhileRunning?: boolean;
+}
+
+export interface WorldBackupsIndex {
+  formatVersion: 1;
+  backups: WorldBackupRecord[];
+}
+
+/** 世界备份视图：备份实际位于 <libraryRoot>/world-backups/<id>/world（由资源库保存副本） */
+export interface WorldBackupView extends WorldBackupRecord {
+  backupPath: string;
+  available: boolean;
+}
+
+export const WORLD_BACKUPS_DIR = 'world-backups';
+
+export function generateWorldBackupId(): string {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+  return `wb_${stamp}_${crypto.randomBytes(2).toString('hex')}`;
+}
+
+export class WorldBackupStore {
+  constructor(private readonly libraryRoot: () => string) {}
+
+  get root(): string {
+    return path.join(this.libraryRoot(), WORLD_BACKUPS_DIR);
+  }
+
+  get indexFile(): string {
+    return path.join(this.root, 'index.json');
+  }
+
+  backupDir(id: string): string {
+    return path.join(this.root, id);
+  }
+
+  backupWorldDir(id: string): string {
+    return path.join(this.root, id, 'world');
+  }
+
+  async load(): Promise<WorldBackupsIndex> {
+    try {
+      const raw = JSON.parse(await fsp.readFile(this.indexFile, 'utf8')) as Partial<WorldBackupsIndex>;
+      const backups = Array.isArray(raw?.backups)
+        ? raw.backups
+            .filter((b): b is WorldBackupRecord => Boolean(b && typeof b === 'object' && typeof (b as WorldBackupRecord).id === 'string'))
+            .map((b) => ({ ...b, formatVersion: 1 as const, backupSubPath: b.backupSubPath || 'world' }))
+        : [];
+      return { formatVersion: 1, backups };
+    } catch {
+      return { formatVersion: 1, backups: [] };
+    }
+  }
+
+  async save(index: WorldBackupsIndex): Promise<void> {
+    await atomicWriteJson(this.indexFile, { formatVersion: 1, backups: index.backups });
+  }
+
+  async add(record: WorldBackupRecord): Promise<void> {
+    const index = await this.load();
+    index.backups = [record, ...index.backups.filter((b) => b.id !== record.id)].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    await this.save(index);
+  }
+
+  async remove(id: string): Promise<WorldBackupRecord | null> {
+    const index = await this.load();
+    const found = index.backups.find((b) => b.id === id) ?? null;
+    if (!found) return null;
+    index.backups = index.backups.filter((b) => b.id !== id);
     await this.save(index);
     return found;
   }

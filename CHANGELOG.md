@@ -1,5 +1,46 @@
 # CHANGELOG
 
+## [0.7.0] - 2026-12-24
+
+### 世界纳入资源库类型下拉框
+
+- 资源库页类型下拉框（`全部类型` / 各类对象）新增 **世界** 选项（`world`）：选择后主卡片内直接显示世界管理面板（不再作为独立卡片缀在所有资源列表后面）。搜索框复用为按世界名称、来源、种子、MC 版本、路径过滤（备份也支持同一搜索词过滤）；对象专属的“仅多个 Profile 使用 / 仅校验异常”选项在世界视图下隐藏。
+- 世界记录表格新增 **种子** 列与来源“运行中”徽标（来源配置/服务端正在运行时显示，提醒备份与导入会被限制）；保留路径引用可用状态（`可用/不可用`）与操作：导入到配置、导入到服务端、**备份…**、移除记录。
+- 新增 IPC：`worlds.backup`、`worlds.backups`、`worlds.deleteBackup`、`worlds.restoreBackupProfile`、`worlds.restoreBackupServer`；`shared/api.ts` 导出 `WorldBackupView`。
+
+### 世界备份：副本保存在资源库，标注种子/体积，运行中风险提示
+
+- **核心**（`packages/core/src/library/worlds.ts` + `worldNbt.ts` + `context.ts`）：
+  - 新增 `WorldBackupStore`：备份副本保存在 `<资源库目录>/world-backups/<备份ID>/world/`，索引写入 `world-backups/index.json`（记录 `id`、世界名、来源类型/ID/名称、原路径、创建时间、**种子**、**体积 `sizeBytes`**、**文件数**、MC 版本/加载器、是否 `forcedWhileRunning`）。备份是完整未压缩副本（体积≈世界大小），随资源库目录迁移；不进入 CAS `objects/`，不参与引用计数与“重建索引”清理。
+  - 新增 `parseLevelDat` / `readLevelDatInfo`（`library/worldNbt.ts`）：解析 `level.dat`（gzip 或原始 NBT），支持 `Data.Seed` 与 **`Data.WorldGenSettings.seed`**（1.16+ 现代世界），64 位长整型用 `BigInt` 转字符串避免精度丢失；同时提取 `LevelName`、`Version.Name`。读取失败返回 `seed: null`，不影响扫描/备份。`scanWorlds` 与 `WorldView` 现在返回/持久化种子；`WorldView` 新增 `seed`、`sourceRunning`。
+  - `createWorldBackup(worldId, {allowRunning?})`：复制世界到资源库，完成后从备份副本的 `level.dat` 读取种子，并记录复制统计出的体积/文件数。**来源配置的游戏或来源服务端正在运行时默认拒绝**（`WORLD_SOURCE_RUNNING`，附风险说明与强制备份建议）；用户确认风险后传 `allowRunning: true` 才强制备份，并在记录中标注 `forcedWhileRunning`。仍会检查来源可用与 `level.dat`。
+  - `listWorldBackups()`（含备份路径与可用性）、`deleteWorldBackup(backupId)`（仅删除资源库中的备份副本与索引记录，不影响原始世界，删除前 UI 二次确认）、`restoreWorldBackupToProfile(backupId, profileId, {targetName?, overwrite?})`、`restoreWorldBackupToServer(backupId, serverId, {overwrite?})`（复用目标存在默认拒绝/显式覆盖/同位置拒绝/目标运行中拒绝 `GAME_RUNNING`/`SERVER_RUNNING` 与进度回调）。
+- **桌面端 UI**（`WorldsSection.tsx` 重构为 `WorldsPanel`）：
+  - 每个世界行新增 **备份…**：点击打开备份弹窗，展示来源、世界种子、目录与备份位置说明；若 `sourceRunning` 则显示风险提示横幅与必勾选确认“我了解风险，仍要强制备份运行中的世界”，按钮变为“强制备份（来源运行中）”；后端若在打开后才检测到运行中也会切换为风险确认状态。备份完成后 toast 标注种子、体积、文件数，并刷新世界与备份列表。
+  - 世界表格下方新增“**资源库中的世界备份**”表格：显示备份名称/ID/MC/加载器、来源（带“运行中强制备份”徽标）、**种子**、**体积与文件数**、创建时间，以及恢复到配置…、恢复到服务端…、删除备份（危险操作二次确认）；无备份时显示引导提示；备份总数与总占用随列表显示。
+  - 导入/恢复弹窗复用同一目标选择、目标文件夹名（配置）、覆盖勾选与进度条流程。
+- **CLI**：新增 `world backup <世界ID> [--force-running]`（输出备份 ID、种子、体积 MB、文件数、来源、位置，强制备份时提示风险注意）、`world backups`、`world restore <备份ID> <profileId> [--name] [--overwrite]`、`world restore-server <备份ID> <serverId> [--overwrite]`、`world delete-backup <备份ID>`；`world scan/list` 输出世界种子与来源运行中标记。
+- 版本号升至 **0.7.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent）。
+
+### 验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 157 个测试全部通过**。新增 `packages/core/test/world-backup.test.ts`（7 个）：
+  - NBT/level.dat 解析：`Data.Seed`（64 位大整数 `1234567890123456789` → 字符串）、`Data.WorldGenSettings.seed` 负数回退、`LevelName`/`Version.Name`、损坏数据返回 `seed:null`、`readLevelDatInfo` 读目录/缺失返回 null；
+  - 扫描记录种子与 `sourceRunning=false`；备份实际复制到 `library/world-backups/<id>/world`，记录种子/体积/文件数/来源，索引写入 `world-backups/index.json`，`listWorldBackups` 可用；
+  - 模拟来源运行中：默认拒绝 `WORLD_SOURCE_RUNNING` 且不产生半成品备份，`allowRunning:true` 强制备份并记录 `forcedWhileRunning`；服务端世界备份记录服务端种子；
+  - 备份恢复到配置（改名、目标存在拒绝、`overwrite` 覆盖）、恢复到服务端（目标存在拒绝/`overwrite`、目标服务端运行中 `SERVER_RUNNING` 拒绝）、删除备份仅删除资源库副本与索引且原始世界保留、找不到备份报 `WORLD_BACKUP_NOT_FOUND`。
+  - 原 150 个测试全部保持通过。
+- 桌面端 `pnpm e2e`（全新临时目录）通过并更新：验证资源库类型下拉框包含“世界”选项，选择后显示 `worlds-panel`、扫描按钮与 `world-backups-section` 并截图 `smoke-19-library-worlds-tab.png`；原有对象列表、迁移等步骤通过。
+- **真实 CLI 验证（`.dev-data`，未触碰真实用户数据目录）**：创建带合法 NBT `level.dat`（种子 `9876543210123456`）的测试世界 → `world scan` 正确显示种子并只记录路径；`world backup` 在 `library/world-backups/wb_…/world/` 创建真实副本并输出种子、体积、文件数、来源与位置；`world backups` 列出备份；`world restore <备份ID> forge-1-21-test --name RestoredBackupWorld` 成功恢复（level.dat 与 region 文件完整）；`world delete-backup` 删除备份副本与记录。验证后已清理测试世界、恢复出的世界副本、世界记录与备份目录。
+
+### 已知限制（0.7.0）
+
+- 世界备份为**完整未压缩副本**（体积约等于世界目录大小，可能占用较多磁盘）；没有增量/差异备份、自动定时备份或备份数量上限；删除备份不可恢复（会先二次确认）。
+- 种子读取支持原版/大多数服务端使用的 `level.dat` NBT（`Data.Seed` 或 `Data.WorldGenSettings.seed`，gzip 或未压缩）；若加载器/模组改写或不生成该字段，显示“未知”。参考世界（路径引用）只读取种子，不统计体积；只有备份记录体积与文件数。
+- 备份副本保存在资源库目录的 `world-backups/` 下，但不属于 CAS `library/objects`，因此不计入资源库统计“对象总数/占用空间/引用计数”，也不受“重建索引”管理（不会被其删除）。
+- 运行中强制备份仅记录并提示风险，不保证存档一致性（区域文件可能仍在写入）；建议关闭来源后再备份。来源运行状态来自当前启动器托管的进程（外部启动的游戏/服务端不会被识别为运行中）。
+- 其余限制同 v0.6.x（服务端进程由启动器托管、控制台只读、资源包不导入服务端等）。
+
 ## [0.6.1] - 2026-12-24
 
 ### 修复：从游戏配置导入服务端时所有模组显示“未知”
