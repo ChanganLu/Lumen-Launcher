@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -92,9 +92,9 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       显式同意 Minecraft EULA 并写入 eula=true（必须携带 --yes 表示你已阅读并同意）
   server start <id> [--memory MB]
       在启动器管理的子进程中启动服务端（自动校验 EULA/端口/文件/Java），当前终端流式显示日志，Ctrl+C 优雅发送 stop 停止
-  server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]...
+  server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]... [--exclude <项目名>]...
       从游戏配置创建服务端：保留 MC 版本与加载器/加载器版本，自动过滤仅客户端模组与资源包，
-      --force-keep 可强制保留指定的仅客户端模组（启动时若不匹配由服务端/加载器报错）
+      --force-keep 可强制保留指定的仅客户端模组，--exclude 可手动排除某些默认保留的模组（启动时若不匹配由服务端/加载器报错）
   world scan
   world list
   world import-profile <世界ID> <profileId> [--name <目标文件夹名>] [--overwrite]
@@ -1131,14 +1131,16 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     return;
   }
   if (sub === 'import-profile') {
-    const args = parseArgs(rest, { multi: ['force-keep'] });
+    const args = parseArgs(rest, { multi: ['force-keep', 'exclude'] });
     const profileId = args.positional[0];
-    if (!profileId) throw new CliError('用法：server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]...');
+    if (!profileId) throw new CliError('用法：server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]... [--exclude <项目名>]...');
     const rawForce = args.opts['force-keep'];
     const forceKeep = Array.isArray(rawForce) ? rawForce : [];
+    const rawExclude = args.opts['exclude'];
+    const excludeMods = Array.isArray(rawExclude) ? rawExclude : [];
     try {
       const result = await ctx.importProfileToServer(
-        { profileId, name: str(args, 'name'), forceKeep },
+        { profileId, name: str(args, 'name'), forceKeep, excludeMods },
         { onProgress: (p) => printer.update(p) },
       );
       printer.finish();
@@ -1147,6 +1149,7 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
       console.log(`  保留模组（${result.importedMods.length}）：${result.importedMods.join('、') || '（无）'}`);
       if (result.forcedKeptMods.length > 0) console.log(`  强制保留的仅客户端模组（${result.forcedKeptMods.length}）：${result.forcedKeptMods.join('、')}（启动时若不匹配将报错）`);
       console.log(`  过滤仅客户端模组（${result.skippedClientMods.length}）：${result.skippedClientMods.map((m) => m.title).join('、') || '（无）'}`);
+      console.log(`  手动排除模组（${result.excludedMods.length}）：${result.excludedMods.map((m) => m.title).join('、') || '（无）'}`);
       console.log(`  过滤资源包（${result.skippedResourcepacks} 个：服务端不加载客户端资源包）`);
       for (const failed of result.failedMods) {
         console.log(`  警告：模组「${failed.title}」未能导入：${failed.message}${failed.suggestion ? `（建议：${failed.suggestion}）` : ''}`);

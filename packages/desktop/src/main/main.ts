@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.6.0';
+const APP_VERSION = '0.6.1';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -474,6 +474,8 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
         onProgress: (progress) => sendEvent({ type: 'progress', jobId: progress.jobId ?? jobId, progress }),
       });
     }
+    case 'profiles.modSides':
+      return context.getProfileModSides(asString(params.id, 'id'));
     case 'profiles.inspectLibraryImport': {
       const kind = params.kind === 'resourcepack' ? 'resourcepack' : 'mod';
       return context.inspectLibraryImport(asString(params.id, 'id'), kind, asString(params.hash, 'hash'));

@@ -1,7 +1,38 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-24，版本 v0.6.0，分支 master）**
-> 新会话请先读下方“v0.6.0 交接”（服务端进程管理/自动端口、从配置导入服务端、资源库世界管理），再按需阅读 v0.5.0 / v0.4.0 / v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-24，版本 v0.6.1，分支 master）**
+> 新会话请先读下方“v0.6.1 交接”（修复导入服务端适用侧未知、逐模组保留滑块），再按需阅读 v0.6.0 / v0.5.0 / v0.4.0 / v0.3.x / v0.2.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.6.1 交接（2026-12-24：修复导入服务端对话框适用侧全“未知” + 逐模组保留“是-否”滑块）
+
+### 本轮完成内容
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 修复适用侧显示 | 对话框不再自行读取旧锁文件 side；后端 `resolveRequirementSide` 扩展为：`local.side → LockedModFile.side → 资源库索引元数据（local.sha1/locked.sha1）→ CAS 文件 `inspectImportMetadata` → Modrinth 项目 client_side/server_side（按项目缓存）→ unknown`；新增 `LauncherContext.getProfileModSides(profileId)` 与 IPC `profiles.modSides`。`importProfileToServer` 复用同一解析（缓存）保证过滤与显示一致 | `core/src/context.ts`、`main.ts`、`ImportProfileServerDialog.tsx` |
+| 逐模组“是-否”滑块 | 每个模组行新增“保留：否 [滑块] 是”（默认仅客户端=否、其它=是）；用户可对任意模组切换保留/不保留，仅客户端切“是”显示“强制保留”徽标与警告；顶部摘要实时统计将保留/强制保留/仅客户端过滤/手动关闭/资源包；后端 `ImportProfileToServerInput` 新增 `keepMods`/`excludeMods`（匹配 project/projectId/`source:project`/`source:projectId`/title/local modId；keep 优先），结果新增 `excludedMods`；进度、toast 汇总与 CLI 输出同步；CLI `server import-profile ... [--exclude <项目名>]...` | `context.ts`、`ImportProfileServerDialog.tsx`、`ServersPage.tsx`、`styles.css`、`cli.ts`、`packages/core/src/context.ts` |
+| 测试与文档 | 新增 `packages/core/test/profile-import-sides.test.ts`（2 个：资源库元数据/文件/Modrinth mock 项目解析 side；keepMods/excludeMods 逐模组选择与分类）；E2E 更新为等待解析完成、断言模组行不含“未知”、点击滑块后摘要变化；版本 **0.6.1**；`CHANGELOG.md` [0.6.1]；`docs/PITFALLS.md` #32；`docs/AGENTS.md`、`docs/HANDOFF.md`、`README.md`、`archive/README.md` 更新 | `packages/core/test/profile-import-sides.test.ts`、`packages/desktop/e2e/smoke.mjs`、`docs/*`、根配置 |
+
+### 本轮验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**16 个测试文件 / 150 个测试全部通过**（原 148 + 新 2）。
+- 桌面端 `pnpm e2e`（全新临时目录）通过：新建配置并添加 sodium 后，在服务端页打开“从配置导入服务端”，等待 `import-profile-mod-0` 与 `keep-switch-0`，断言模组行文本不再包含“未知”（sodium 正确显示为仅客户端），点击 `.yesno-switch` 后 `import-profile-summary` 文本发生变化并截图 `smoke-16-import-profile-server-dialog.png`；其余既有 E2E 步骤全部通过。
+- 未触碰用户真实数据目录与真实账号配置。
+
+### 说明与限制
+
+- 适用侧未知仍可能出现在：本地/资源库 Forge/NeoForge 模组（`mods.toml` 无标准侧字段）、CurseForge 模组、旧锁文件且离线无法请求 Modrinth 项目的模组——按未知默认“是”（保留），可手动切为“否”。
+- 打开对话框/切换配置时会按需请求 Modrinth 项目接口（每个缺失 side 的项目一次，进程内缓存仅限本次调用），网络慢时显示“正在解析模组适用侧…”加载态。
+- 若 `keepMods` 与 `excludeMods` 同时包含同一模组，当前以 keep 优先；UI 不会同时发送两者。
+- 其余限制同 v0.6.0（服务端进程由启动器托管、资源包不导入服务端且不支持强制保留、世界路径引用等）。**本轮未 push 到 GitHub**（仅本地提交）。
+
+### 下一步建议
+
+1. 对话框额外支持对资源包选择强制保留（当前明确提示服务端不加载资源包）；关注未知侧模组的手动提示是否足够。
+2. 将 `resolveRequirementSide` 的 Modrinth side 结果缓存到 Profile 锁文件或资源库元数据（重新解析时写回），减少旧配置每次打开对话框的网络请求。
+3. 延续 v0.6.0 建议：服务端控制台命令输入/强制停止按钮、世界大小预扫描/自动登记、Forge/NeoForge 真实 GUI 启动验证等。
+
+---
 
 ## v0.6.0 交接（2026-12-24：服务端进程管理/自动端口、从配置导入服务端、资源库世界管理）
 

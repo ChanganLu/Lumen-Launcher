@@ -1,5 +1,38 @@
 # CHANGELOG
 
+## [0.6.1] - 2026-12-24
+
+### 修复：从游戏配置导入服务端时所有模组显示“未知”
+
+- **原因**：对话框只在渲染进程里读取 `Requirement.local.side ?? profile.locked.mods[].side`，对旧配置/旧锁文件（v0.5.0 之前解析或未保存 side 的条目）这些字段不存在，于是全部退回“未知”；而资源库页面在 v0.5.0 已通过补全资源库元数据/读取文件正确得到适用侧，导入服务端时后端也会再解析/过滤，所以出现“窗口全未知、资源库与导入结果正常”的不一致。
+- **修复**：把适用侧解析收敛到后端唯一入口 `LauncherContext.resolveRequirementSide()` 并公开 `getProfileModSides(profileId)`（IPC `profiles.modSides`）：
+  1. `local.side` → 2. 锁文件 `LockedModFile.side` → 3. 资源库索引元数据（本地条目 sha1 / 锁定文件 sha1 的 `side`）→ 4. 读取资源库中的文件调用 `inspectImportMetadata`（Fabric environment / 旧 mcmod.info 等）→ 5. Modrinth 项目 `client_side`/`server_side`（按项目缓存；离线或失败按未知处理）。CurseForge / 本地 Forge·NeoForge 无侧信息时仍如实显示“未知”。
+  - `importProfileToServer` 也复用同一解析方法（带缓存），过滤结果与窗口显示保持一致。对话框打开/切换配置时调用 `profiles.modSides`，加载期间显示“正在解析模组适用侧…”，失败时回退到锁文件/本地元数据并提示（默认按未知保留）。
+
+### 新功能：每个模组使用“是-否”滑块选择是否保留
+
+- **对话框**（`ImportProfileServerDialog.tsx`）：每个模组行新增“保留” **是 / 否 滑块开关**（默认：仅客户端 = 否，其它 = 是）；用户可以提前对任意模组切换保留/不保留：
+  - 仅客户端模组切为“是” → 标记“强制保留”，提示启动时若不匹配将由服务端/加载器报错（本地条目会写入 `allowIncompatible` 与原因）；
+  - 双端/仅服务端/未知模组可切为“否”手动排除；
+  - 行内与顶部摘要实时显示：将保留 X 个（其中强制保留 Y 个）· 不保留 Z 个（仅客户端默认过滤 A 个 · 手动关闭 B 个）· 资源包 N 个不导入。
+- **后端**：`ImportProfileToServerInput` 新增 `keepMods?: string[]` / `excludeMods?: string[]`（按 project / projectId / `source:project` / `source:projectId` / title / 本地 modId 匹配；`forceKeep` 保持兼容用于强制保留仅客户端模组）；`keepMods` 优先于 `excludeMods`。`ImportProfileToServerResult` 新增 `excludedMods`（非客户端但被用户手动关闭的模组）；仅客户端未保留仍归类 `skippedClientMods`。进度/汇总/CLI 输出均包含手动排除数量。
+- **CLI**：`server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]... [--exclude <项目名>]...` 支持手动排除模组并打印排除清单。
+- 桌面端导入完成 toast 汇总更新为“保留 X 个（强制保留 Y 个）、不保留 Z 个（仅客户端默认过滤 A · 手动关闭 B）、资源包 N 个”。
+
+### 验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**16 个测试文件 / 150 个测试全部通过**。新增 `packages/core/test/profile-import-sides.test.ts`（2 个）：
+  - `getProfileModSides`：本地条目缺 `local.side` 时从资源库索引元数据（side=server）与资源库文件内容（Fabric environment=client）解析，Modrinth 条目在旧锁文件无 side 时通过项目 `client_side/server_side` 解析为 client（mock fetch 验证发起 `/v2/project/...` 请求）；已带 `local.side` 且无需网络的情况直接命中。
+  - `keepMods` / `excludeMods` 逐模组选择：强制保留仅客户端、手动排除双端/仅服务端模组、仅客户端默认过滤；本地强制保留写入 `allowIncompatible`；`excludedMods` / `skippedClientMods` / `forcedKeptMods` / `importedMods` 分类正确。
+- 桌面端 `pnpm e2e`（全新临时目录）通过并更新检查：打开“从配置导入服务端”对话框后等待适用侧解析完成，断言模组行不再显示“未知”（sodium 应显示为仅客户端），点击“是/否”滑块后顶部摘要发生变化并截图 `smoke-16-import-profile-server-dialog.png`。
+- 现有 148 个测试全部保持通过；未改动用户真实数据目录。
+
+### 已知限制（0.6.1）
+
+- 仅客户端/仅服务端的判定仍受元数据来源限制：本地/资源库中的 Forge/NeoForge 模组（`mods.toml` 无标准侧字段）与 CurseForge 模组显示“未知”（默认保留，可手动关闭）；旧锁文件且离线时 Modrinth 模组无法联网取侧信息也会显示未知。
+- 对话框打开/切换配置时会按需请求 Modrinth 项目接口补全缺失的 side（每个未知项目一次，带缓存）；网络较慢时“正在解析模组适用侧…”会短暂停留。
+- 资源包仍一律不导入服务端，暂不支持用滑块强制保留资源包。
+
 ## [0.6.0] - 2026-12-24
 
 ### 服务端进程管理（在启动器内直接/后台启动与停止）

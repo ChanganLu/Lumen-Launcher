@@ -296,7 +296,8 @@ export function ServersPage({ progressMap, serverRuntime }: { progressMap: Recor
           onClose={() => setShowImportProfile(false)}
           onImported={async (result: ImportProfileToServerResult) => {
             setShowImportProfile(false);
-            const summary = `已从配置导入服务端「${result.server.name}」（${result.server.type} ${result.server.minecraft} · 端口 ${result.server.port}）：保留 ${result.importedMods.length} 个模组，过滤仅客户端模组 ${result.skippedClientMods.length} 个、资源包 ${result.skippedResourcepacks} 个${result.forcedKeptMods.length ? `，强制保留 ${result.forcedKeptMods.length} 个（启动时若不匹配会报错）` : ''}`;
+            const skippedTotal = result.skippedClientMods.length + result.excludedMods.length;
+            const summary = `已从配置导入服务端「${result.server.name}」（${result.server.type} ${result.server.minecraft} · 端口 ${result.server.port}）：保留 ${result.importedMods.length} 个模组${result.forcedKeptMods.length ? `（其中强制保留仅客户端 ${result.forcedKeptMods.length} 个，启动时若不匹配会报错）` : ''}，不保留 ${skippedTotal} 个（仅客户端默认过滤 ${result.skippedClientMods.length} 个 · 手动关闭 ${result.excludedMods.length} 个）、资源包 ${result.skippedResourcepacks} 个`;
             toast.success(summary);
             for (const failed of result.failedMods) {
               toast.push({ kind: 'error', message: `模组「${failed.title}」未能导入服务端：${failed.message}`, suggestion: failed.suggestion });

@@ -169,8 +169,13 @@ try {
     // 3.1 从资源库导入模组：打开资源库选择弹窗（空库时给出提示并可复用已有对象）
     await window.click('[data-testid="import-library-mod-btn"]');
     await window.waitForSelector('[data-testid="library-picker-search"]');
-    const pickerText = await window.textContent('.modal');
-    if (!pickerText?.includes('资源库中还没有模组对象')) throw new Error(`资源库选择弹窗未显示空库提示：${pickerText}`);
+    await window.waitForFunction(
+      () => document.querySelector('.modal')?.textContent?.includes('资源库中还没有模组对象'),
+      { timeout: 15000 },
+    ).catch(async () => {
+      const pickerText = await window.textContent('.modal');
+      throw new Error(`资源库选择弹窗未显示空库提示：${pickerText}`);
+    });
     await shot(window, 'library-picker-empty');
     await window.click('.modal-footer .btn');
 
@@ -244,7 +249,17 @@ try {
     if (!(await window.$('[data-testid="import-profile-server-btn"]'))) throw new Error('缺少“从配置导入服务端”按钮');
     await window.click('[data-testid="import-profile-server-btn"]');
     await window.waitForSelector('[data-testid="import-profile-select"]');
-    await window.waitForTimeout(400);
+    await window.waitForSelector('[data-testid="import-profile-mod-0"]', { timeout: 20000 });
+    await window.waitForSelector('[data-testid="keep-switch-0"]', { state: 'attached' });
+    const summaryBefore = await window.textContent('[data-testid="import-profile-summary"]');
+    const mod0Text = await window.textContent('[data-testid="import-profile-mod-0"]');
+    if (mod0Text?.includes('未知')) throw new Error(`导入服务端对话框模组适用侧不应全为未知：${mod0Text}`);
+    await window.click('[data-testid="import-profile-mod-0"] .yesno-switch');
+    await window.waitForFunction((before) => {
+      const el = document.querySelector('[data-testid="import-profile-summary"]');
+      return el && el.textContent !== before;
+    }, summaryBefore);
+    await window.waitForTimeout(300);
     await shot(window, 'import-profile-server-dialog');
     await window.click('.modal-footer .btn:not(.btn-primary)');
     await window.click('[data-testid="new-server-btn"]');

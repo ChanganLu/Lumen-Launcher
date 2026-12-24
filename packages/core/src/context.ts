@@ -140,8 +140,12 @@ export interface ImportProfileToServerInput {
   profileId: string;
   /** 新服务端名称（默认「<配置名> 服务端」） */
   name?: string;
-  /** 强制保留的仅客户端模组（匹配 project / projectId / source:project / title） */
+  /** 兼容旧调用：强制保留的仅客户端模组（匹配 project / projectId / source:project / title / 本地 modId） */
   forceKeep?: string[];
+  /** 显式选择“保留”的模组（匹配规则同上；仅客户端模组被选中时视为强制保留） */
+  keepMods?: string[];
+  /** 显式选择“不保留”的模组（非客户端模组会被排除；仅客户端模组默认即不保留） */
+  excludeMods?: string[];
 }
 
 export interface ImportProfileToServerResult {
@@ -149,6 +153,8 @@ export interface ImportProfileToServerResult {
   importedMods: string[];
   forcedKeptMods: string[];
   skippedClientMods: { title: string; project: string; projectId?: string }[];
+  /** 非仅客户端、但被用户显式选择为“不保留”的模组 */
+  excludedMods: { title: string; project: string; projectId?: string }[];
   skippedResourcepacks: number;
   failedMods: { title: string; message: string; suggestion?: string }[];
 }
@@ -244,7 +250,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.6.0';
+    this.launcherVersion = options.launcherVersion ?? '0.6.1';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -387,7 +393,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.1'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -397,7 +403,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.6.1'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1265,7 +1271,16 @@ export class LauncherContext {
     this.serverRunner.killAll();
   }
 
-  private async resolveRequirementSide(profile: Profile, req: Requirement): Promise<ModSide> {
+  /**
+   * 判定某个 Profile 模组的适用侧（用于导入服务端过滤与对话框展示）：
+   * local.side → 锁文件 LockedModFile.side → 资源库索引元数据（本地 sha1 / 锁定文件 sha1）→
+   * 读取资源库中本地文件元数据 → Modrinth 项目 client_side/server_side（带缓存）；离线或无法判断时为 unknown。
+   */
+  private async resolveRequirementSide(
+    profile: Profile,
+    req: Requirement,
+    projectSideCache?: Map<string, ModSide>,
+  ): Promise<ModSide> {
     if (req.local?.side) return req.local.side;
     const locked = profile.locked?.mods.find(
       (m) =>
@@ -1274,26 +1289,81 @@ export class LauncherContext {
           m.project.toLowerCase() === req.project.toLowerCase()),
     );
     if (locked?.side) return locked.side;
-    if (req.source === 'local' && req.local?.sha1 && (await this.library.hasObject(req.local.sha1).catch(() => false))) {
+    let index: Awaited<ReturnType<ResourceLibrary['loadIndex']>> | null = null;
+    const loadIndexOnce = async () => {
+      if (!index) index = await this.library.loadIndex();
+      return index;
+    };
+    if (req.source === 'local' && req.local?.sha1) {
+      const meta = (await loadIndexOnce()).objects[req.local.sha1.toLowerCase()];
+      if (meta?.side) return meta.side;
+      if (await this.library.hasObject(req.local.sha1).catch(() => false)) {
+        try {
+          const bytes = await this.library.readObjectBuffer(req.local.sha1);
+          const inspected = inspectImportMetadata(bytes, req.local.filename, 'mod');
+          if (inspected.recognized && inspected.side) return inspected.side;
+        } catch {
+          /* 忽略，继续尝试其它来源 */
+        }
+      }
+    }
+    if (locked?.sha1) {
+      const meta = (await loadIndexOnce()).objects[locked.sha1.toLowerCase()];
+      if (meta?.side) return meta.side;
+    }
+    if (req.source === 'modrinth') {
+      const key = (req.projectId ?? req.project).toLowerCase();
+      const cached = projectSideCache?.get(key);
+      if (cached) return cached;
       try {
-        const bytes = await this.library.readObjectBuffer(req.local.sha1);
-        const meta = inspectImportMetadata(bytes, req.local.filename, 'mod');
-        if (meta.recognized && meta.side) return meta.side;
+        const project = await this.modrinth.getProject(req.projectId ?? req.project);
+        const side = modSideFromModrinth(project);
+        projectSideCache?.set(key, side);
+        if (side !== 'unknown') return side;
       } catch {
-        /* 忽略，按未知处理 */
+        /* 离线或接口失败：按未知处理 */
       }
     }
     return 'unknown';
   }
 
+  /** 供“从配置导入服务端”对话框展示：返回 Profile 每个模组（按 mods 顺序）的适用侧 */
+  async getProfileModSides(profileId: string): Promise<{ sides: ModSide[] }> {
+    const profile = await this.profiles.get(profileId);
+    const cache = new Map<string, ModSide>();
+    const sides: ModSide[] = [];
+    for (const req of profile.mods) {
+      sides.push(await this.resolveRequirementSide(profile, req, cache));
+    }
+    return { sides };
+  }
+
+  private static modSelectorCandidates(req: Requirement): string[] {
+    const title = req.title ?? req.project;
+    return [
+      req.project,
+      req.projectId ?? '',
+      `${req.source}:${req.project}`,
+      `${req.source}:${req.projectId ?? req.project}`,
+      title,
+      req.local?.modId ?? '',
+    ]
+      .filter(Boolean)
+      .map((v) => v.toLowerCase());
+  }
+
   /**
-   * 从游戏配置导入服务端：保留 Minecraft 版本与加载器/加载器版本，过滤仅客户端模组与资源包，
-   * 允许通过 forceKeep 强制保留指定的仅客户端模组（启动时若不匹配由服务端/加载器报错）。
+   * 从游戏配置导入服务端：保留 Minecraft 版本与加载器/加载器版本，默认过滤仅客户端模组与资源包；
+   * 支持 forceKeep / keepMods 强制保留仅客户端模组，excludeMods 排除任意模组（启动时若不匹配由服务端/加载器报错）。
    */
   async importProfileToServer(input: ImportProfileToServerInput, hooks?: JobHooks): Promise<ImportProfileToServerResult> {
     const profile = await this.profiles.get(input.profileId);
     const serverName = (input.name ?? '').trim() || `${profile.name} 服务端`;
-    const forceSet = new Set((input.forceKeep ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean));
+    const toSet = (values?: string[]) => new Set((values ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean));
+    const forceSet = toSet(input.forceKeep);
+    const keepSet = toSet(input.keepMods);
+    const excludeSet = toSet(input.excludeMods);
+    const sideCache = new Map<string, ModSide>();
     const type: ServerType = profile.loader.type;
     const loaderVersion = profile.locked?.loader.version ?? profile.loader.version;
     const server = await this.createServer(
@@ -1308,14 +1378,22 @@ export class LauncherContext {
     const importedMods: string[] = [];
     const forcedKeptMods: string[] = [];
     const skippedClientMods: { title: string; project: string; projectId?: string }[] = [];
+    const excludedMods: { title: string; project: string; projectId?: string }[] = [];
     const failedMods: { title: string; message: string; suggestion?: string }[] = [];
     for (const req of profile.mods) {
       const title = req.title ?? req.project;
-      const side = await this.resolveRequirementSide(profile, req);
-      const candidates = [req.project, req.projectId ?? '', `${req.source}:${req.project}`, title, req.local?.modId ?? ''].map((v) => v.toLowerCase());
-      const forced = candidates.some((c) => forceSet.has(c));
-      if (side === 'client' && !forced) {
-        skippedClientMods.push({ title, project: req.project, ...(req.projectId ? { projectId: req.projectId } : {}) });
+      const side = await this.resolveRequirementSide(profile, req, sideCache);
+      const candidates = LauncherContext.modSelectorCandidates(req);
+      const matches = (set: Set<string>) => candidates.some((c) => set.has(c));
+      const keepRequested = matches(keepSet) || matches(forceSet);
+      const excludeRequested = matches(excludeSet) && !keepRequested;
+      if (side === 'client') {
+        if (!keepRequested) {
+          skippedClientMods.push({ title, project: req.project, ...(req.projectId ? { projectId: req.projectId } : {}) });
+          continue;
+        }
+      } else if (excludeRequested) {
+        excludedMods.push({ title, project: req.project, ...(req.projectId ? { projectId: req.projectId } : {}) });
         continue;
       }
       const reqCopy: Partial<Requirement> = {
@@ -1329,7 +1407,7 @@ export class LauncherContext {
         pinnedVersionNumber: req.pinnedVersionNumber,
         ...(req.local ? { local: { ...req.local } } : {}),
       };
-      if (side === 'client' && forced) {
+      if (side === 'client' && keepRequested) {
         forcedKeptMods.push(title);
         if (reqCopy.local) {
           reqCopy.local.allowIncompatible = true;
@@ -1347,7 +1425,7 @@ export class LauncherContext {
     hooks?.onProgress?.({
       jobId: hooks?.jobId,
       phase: 'done',
-      label: `已从配置「${profile.name}」导入服务端「${serverName}」：保留 ${importedMods.length} 个模组，过滤仅客户端模组 ${skippedClientMods.length} 个、资源包 ${profile.resourcepacks.length} 个${forcedKeptMods.length ? `，强制保留 ${forcedKeptMods.length} 个` : ''}${failedMods.length ? `，失败 ${failedMods.length} 个` : ''}`,
+      label: `已从配置「${profile.name}」导入服务端「${serverName}」：保留 ${importedMods.length} 个模组，过滤仅客户端模组 ${skippedClientMods.length} 个${excludedMods.length ? `、手动排除 ${excludedMods.length} 个` : ''}、资源包 ${profile.resourcepacks.length} 个${forcedKeptMods.length ? `，强制保留 ${forcedKeptMods.length} 个` : ''}${failedMods.length ? `，失败 ${failedMods.length} 个` : ''}`,
       done: 1,
       total: 1,
     });
@@ -1356,6 +1434,7 @@ export class LauncherContext {
       importedMods,
       forcedKeptMods,
       skippedClientMods,
+      excludedMods,
       skippedResourcepacks: profile.resourcepacks.length,
       failedMods,
     };

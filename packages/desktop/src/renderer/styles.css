@@ -2166,3 +2166,76 @@ summary:focus-visible {
   word-break: break-all;
   line-height: 1.45;
 }
+
+/* 从配置导入服务端的“保留：是 / 否”滑块 */
+.keep-switch-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.keep-switch-caption {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.yesno-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.yesno-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.yesno-text {
+  font-size: 12px;
+  color: var(--text-2);
+  opacity: 0.65;
+}
+.yesno-text.active {
+  color: var(--text);
+  opacity: 1;
+  font-weight: 600;
+}
+.yesno-track {
+  position: relative;
+  display: inline-block;
+  width: 38px;
+  height: 20px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--red, #ef4444) 32%, var(--border));
+  border: 1px solid var(--border);
+  transition: background 0.15s ease;
+}
+.yesno-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: transform 0.15s ease;
+}
+.yesno-switch.on .yesno-track {
+  background: var(--accent, #35d07f);
+  border-color: transparent;
+}
+.yesno-switch.on .yesno-thumb {
+  transform: translateX(18px);
+}
+.yesno-switch input:disabled + .yesno-track {
+  opacity: 0.55;
+}
+.yesno-switch input:focus-visible + .yesno-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.keep-hint-warn {
+  color: var(--amber, #f59e0b) !important;
+}
