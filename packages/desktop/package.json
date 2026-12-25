@@ -1,13 +1,15 @@
 {
   "name": "@lumen/desktop",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "main": "out/main.cjs",
   "scripts": {
     "build": "node scripts/build.mjs",
     "start": "electron out/main.cjs",
-    "e2e": "node e2e/smoke.mjs"
+    "e2e": "node e2e/smoke.mjs",
+    "dist": "node scripts/dist.mjs --win portable",
+    "dist:dir": "node scripts/dist.mjs --win dir"
   },
   "dependencies": {
     "@lumen/core": "workspace:*",
@@ -19,8 +21,55 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "electron": "45.8.2",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
     "vite": "^8.4.5"
-  }
+  },
+  "build": {
+    "appId": "com.changanlu.lumen-launcher",
+    "productName": "Lumen Launcher",
+    "copyright": "Personal learning project",
+    "directories": {
+      "output": "dist-win",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "asar": false,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "Lumen-Launcher-${version}-portable.exe"
+    },
+    "mac": {
+      "category": "public.app-category.games",
+      "icon": "build/icon.png",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "linux": {
+      "category": "Game",
+      "icon": "build/icon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    }
+  },
+  "description": "Lumen Launcher - personal, non-commercial Minecraft: Java Edition launcher",
+  "author": "ChanganLu"
 }

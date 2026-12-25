@@ -34,3 +34,7 @@
 ## v0.9.0（2026-12-25）
 
 - 本次大版本验证用测试服务端 `Config Test Server` 已在 `.dev-data` 中创建、修改配置并删除；工作区根目录没有需要归档的已跟踪临时文件，探测产物仍在 gitignored `.dev-data/`。
+
+## v1.0.0（2026-12-25）
+
+- 本次大版本新增界面中英文切换与 Windows 便携 EXE 打包；工作区根目录没有需要归档的已跟踪临时文件。临时翻译辅助文件（`.dev-data/zh-*.json`、`_translate_fragments.mjs`、`_extract_zh*.cjs`、`_changelog_100.md`、`_handoff_100.md`、`_pitfalls_100.md` 等）均位于 gitignored 的 `.dev-data/`，验证后清理；打包产物在 `packages/desktop/dist-win/`（gitignored，发布 Release 时作为附件上传）；旧构建目录 `packages/desktop/release`、`packages/desktop/dist` 在本机可能因文件锁定残留，均已忽略且未纳入仓库。

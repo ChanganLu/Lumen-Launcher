@@ -28,6 +28,7 @@ export type SharedStorageMethod = 'hardlink' | 'symlink';
 export type AccountType = 'offline' | 'microsoft';
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type AccentColor = 'emerald' | 'blue' | 'violet' | 'amber' | 'rose';
+export type UiLanguage = 'en' | 'zh';
 
 export const THEME_MODES: { id: ThemeMode; label: string }[] = [
   { id: 'dark', label: '深色' },
@@ -45,6 +46,8 @@ export const ACCENT_COLORS: { id: AccentColor; label: string }[] = [
 
 export interface LauncherConfig {
   formatVersion: 1;
+  /** 桌面端界面语言：默认英文（en），可切换为中文（zh） */
+  language: UiLanguage;
   /** 下载源：官方源或 BMCLAPI；默认值见 DEFAULT_MIRROR */
   mirror: MirrorId;
   /** 实验性开关：共享只读对象存储，默认关闭 */
@@ -86,6 +89,7 @@ export interface LauncherConfig {
 
 export const DEFAULT_CONFIG: LauncherConfig = {
   formatVersion: 1,
+  language: 'en',
   mirror: DEFAULT_MIRROR,
   experimentalSharedStorage: false,
   sharedStorageMethod: 'hardlink',
@@ -146,8 +150,10 @@ export function sanitizeConfig(raw: unknown): LauncherConfig {
   const accountType: AccountType = account.type === 'microsoft' ? 'microsoft' : 'offline';
   const theme: ThemeMode = appearance.theme === 'light' || appearance.theme === 'system' ? appearance.theme : 'dark';
   const accent: AccentColor = ACCENT_COLORS.some((c) => c.id === appearance.accent) ? (appearance.accent as AccentColor) : 'emerald';
+  const language: UiLanguage = input.language === 'zh' ? 'zh' : 'en';
   return {
     formatVersion: 1,
+    language,
     mirror,
     experimentalSharedStorage: asBoolean(input.experimentalSharedStorage, false),
     sharedStorageMethod: method,
@@ -230,6 +236,7 @@ export async function saveConfig(dataDir: string, config: LauncherConfig): Promi
 }
 
 export interface ConfigPatch {
+  language?: UiLanguage;
   mirror?: MirrorId;
   experimentalSharedStorage?: boolean;
   sharedStorageMethod?: SharedStorageMethod;

@@ -3,5 +3,6 @@ packages:
 allowBuilds:
   esbuild: true
   electron: true
+  electron-winstaller: true
 minimumReleaseAgeExclude:
   - vite@8.4.5

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppInfo, JobProgress, LumenEvent, ServerProcessInfo } from '../shared/api';
 import type { LaunchState, LaunchStateInfo, LauncherConfig, ConfigPatch } from '@lumen/core';
 import { call, onEvent } from './lib';
+import { setUiLanguage } from './i18n';
 import { ToastContext, ToastStack, makeToastApi, type ToastItem } from './ui';
 import { ProfilesPage } from './pages/ProfilesPage';
 import { ServersPage } from './pages/ServersPage';
@@ -23,7 +24,7 @@ export interface ServerRuntime {
 }
 
 const NAV_ITEMS: { id: PageId; label: string; icon: string }[] = [
-  { id: 'profiles', label: '配置', icon: 'M4 5h16v4H4zM4 11h16v4H4zM4 17h10v3H4z' },
+  { id: 'profiles', label: '游戏配置', icon: 'M4 5h16v4H4zM4 11h16v4H4zM4 17h10v3H4z' },
   { id: 'servers', label: '服务端', icon: 'M5 4h14a1 1 0 0 1 1 1v5H4V5a1 1 0 0 1 1-1zm-1 9h16v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-6zm3-6h2v1H7V7zm0 9h2v1H7v-1z' },
   { id: 'library', label: '资源库', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z' },
   { id: 'settings', label: '设置', icon: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm9 4-2 .9-.5 1.2 1 1.9-1.4 1.4-1.9-1-1.2.5-.9 2h-2l-.9-2-1.2-.5-1.9 1-1.4-1.4 1-1.9-.5-1.2L4 12l2-.9.5-1.2-1-1.9 1.4-1.4 1.9 1 1.2-.5.9-2h2l.9 2 1.2.5 1.9-1 1.4 1.4-1 1.9.5 1.2z' },
@@ -143,6 +144,11 @@ export function App() {
     setConfig(next);
     return next;
   }, []);
+
+  // 应用界面语言（默认英文；可切换中文并持久化在 config.json）
+  useEffect(() => {
+    setUiLanguage(config?.language === 'zh' ? 'zh' : 'en');
+  }, [config?.language]);
 
   // 应用外观主题：data-theme（dark/light，system 跟随系统）+ data-accent（强调色）
   const themeMode = config?.appearance.theme ?? 'dark';

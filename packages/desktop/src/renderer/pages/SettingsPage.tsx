@@ -43,9 +43,11 @@ export function SettingsPage({ appInfo, config, updateConfig, refreshConfig, onC
       <header className="page-header">
         <div>
           <h1>设置</h1>
-          <p className="page-sub">配置保存在数据目录的 config.json 中；默认值（如下载源）会显示在对应选项旁。</p>
+          <p className="page-sub">设置保存在数据目录的 config.json 中；默认值（如下载源）会显示在对应选项旁。</p>
         </div>
       </header>
+
+      <LanguageCard config={config} updateConfig={updateConfig} toast={toast} />
 
       <AppearanceCard config={config} updateConfig={updateConfig} toast={toast} />
 
@@ -60,6 +62,48 @@ export function SettingsPage({ appInfo, config, updateConfig, refreshConfig, onC
       <JavaCard config={config} updateConfig={updateConfig} toast={toast} />
 
       <CurseForgeCard config={config} onSave={(key) => applyPatch('curseforge', { curseForgeApiKey: key }, key ? '已保存 CurseForge API Key' : '已清空 CurseForge API Key')} busy={busyKey === 'curseforge'} />
+    </div>
+  );
+}
+
+// ------------------------------ 界面语言 ------------------------------
+
+function LanguageCard({ config, updateConfig, toast }: { config: LauncherConfig; updateConfig: (patch: ConfigPatch) => Promise<LauncherConfig>; toast: ToastApi }) {
+  const language: 'en' | 'zh' = config.language === 'zh' ? 'zh' : 'en';
+  const [busy, setBusy] = useState(false);
+
+  const setLanguage = async (id: 'en' | 'zh') => {
+    if (id === language) return;
+    setBusy(true);
+    try {
+      await updateConfig({ language: id });
+      toast.success(id === 'zh' ? '已切换界面语言：简体中文（下次启动仍保留）' : 'Language switched to English (remembered next launch)');
+    } catch (error) {
+      toast.error(error, '保存语言设置失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card" data-testid="language-card">
+      <div className="card-head">
+        <div>
+          <div className="card-title">语言</div>
+          <div className="card-sub">界面语言（默认 English）。切换立即生效并保存在 config.json，下次启动仍会保留。</div>
+        </div>
+      </div>
+      <div className="form-grid">
+        <div className="accent-swatches">
+          <button className={`accent-swatch ${language === 'en' ? 'active' : ''}`} onClick={() => void setLanguage('en')} disabled={busy} data-testid="language-en">
+            English{language === 'en' ? <span>✓</span> : null}
+          </button>
+          <button className={`accent-swatch ${language === 'zh' ? 'active' : ''}`} onClick={() => void setLanguage('zh')} disabled={busy} data-testid="language-zh">
+            简体中文{language === 'zh' ? <span>✓</span> : null}
+          </button>
+        </div>
+        <span className="field-hint">Language: English (default) or 简体中文. The choice applies immediately and is stored in config.json for the next launch.</span>
+      </div>
     </div>
   );
 }

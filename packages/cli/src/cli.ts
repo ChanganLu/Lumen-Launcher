@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.9.0';
+const VERSION = '1.0.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -41,7 +41,7 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       列出 Minecraft 版本
   config [set <键> <值>]
       查看或修改配置（mirror / experimental-shared-storage / shared-method / curseforge-api-key /
-      java-path / auto-download-java / username / account-type / ms-client-id / theme / accent /
+      java-path / auto-download-java / username / account-type / ms-client-id / theme / accent / language /
       library-dir / min-memory / max-memory / concurrency）
   profile list
   profile create --name <名称> --mc <版本> [--loader vanilla|fabric|forge|neoforge] [--loader-version <版本>] [--id <ID>]
@@ -303,6 +303,7 @@ const CONFIG_KEYS: Record<string, string> = {
   'ms-client-id': 'auth.msClientId（Azure 应用 Client ID）',
   theme: 'appearance.theme (dark | light | system)',
   accent: 'appearance.accent (emerald | blue | violet | amber | rose)',
+  language: 'language (en | zh，桌面端界面语言，默认 en)',
   'library-dir': 'libraryDir（资源库目录；留空字符串恢复默认，不会自动迁移文件）',
   'min-memory': 'java.defaultMinMemoryMb',
   'max-memory': 'java.defaultMaxMemoryMb',
@@ -362,6 +363,10 @@ async function cmdConfig(ctx: LauncherContext, argv: string[]): Promise<void> {
       case 'accent':
         if (!['emerald', 'blue', 'violet', 'amber', 'rose'].includes(value)) throw new CliError('accent 只能是 emerald、blue、violet、amber 或 rose');
         patch = { appearance: { accent: value as AccentColor } };
+        break;
+      case 'language':
+        if (value !== 'en' && value !== 'zh') throw new CliError('language 只能是 en 或 zh');
+        patch = { language: value };
         break;
       case 'library-dir':
         patch = { libraryDir: value.trim() ? value.trim() : null };

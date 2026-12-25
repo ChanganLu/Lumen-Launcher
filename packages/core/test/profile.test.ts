@@ -120,6 +120,11 @@ describe('Profile 规范化与校验', () => {
     });
     // 非法值回退默认
     expect(sanitizeConfig({ mirror: 'nope' }).mirror).toBe('official');
+    // 界面语言：默认英文，可切换中文；非法值回退英文
+    expect(DEFAULT_CONFIG.language).toBe('en');
+    expect(sanitizeConfig({}).language).toBe('en');
+    expect(sanitizeConfig({ language: 'zh' }).language).toBe('zh');
+    expect(sanitizeConfig({ language: 'fr' }).language).toBe('en');
   });
 });
 

@@ -84,11 +84,11 @@ export function ProfilesPage(props: ProfilesPageProps) {
     <div className="page">
       <header className="page-header">
         <div>
-          <h1>配置</h1>
-          <p className="page-sub">每个配置保存为一个可读的 JSON 锁文件，记录资源引用、加载器版本、JVM 参数与手动覆盖项。</p>
+          <h1>游戏配置</h1>
+          <p className="page-sub">每个游戏配置保存为一个可读的 JSON 锁文件，记录资源引用、加载器版本、JVM 参数与手动覆盖项。</p>
         </div>
         <button className="btn btn-primary" onClick={() => setShowCreate(true)} data-testid="new-profile-btn">
-          + 新建配置
+          + 新建游戏配置
         </button>
       </header>
 
@@ -100,11 +100,11 @@ export function ProfilesPage(props: ProfilesPageProps) {
 
       <div className="profiles-layout">
         <div className="card profile-list" data-testid="profile-list">
-          <div className="card-title">全部配置（{profiles.length}）</div>
+          <div className="card-title">全部游戏配置（{profiles.length}）</div>
           {!loaded ? (
             <Spinner label="加载中…" />
           ) : profiles.length === 0 ? (
-            <div className="muted small">还没有配置。点击右上角“新建配置”选择一个 Minecraft 版本与加载器开始。</div>
+            <div className="muted small">还没有游戏配置。点击右上角“新建游戏配置”选择一个 Minecraft 版本与加载器开始。</div>
           ) : (
             profiles.map((p) => {
               const running = runningIds.includes(p.id);
@@ -163,7 +163,7 @@ export function ProfilesPage(props: ProfilesPageProps) {
           ) : (
             <div className="card">
               <div className="empty-state">
-                <div className="empty-title">选择或新建一个配置</div>
+                <div className="empty-title">选择或新建一个游戏配置</div>
                 <div className="empty-hint">配置决定使用哪个 Minecraft 版本、加载器、模组与 JVM 参数；启动前会自动校验实例并补全缺失文件。</div>
               </div>
             </div>
@@ -182,7 +182,7 @@ export function ProfilesPage(props: ProfilesPageProps) {
           }}
           onFailed={async (error) => {
             setShowCreate(false);
-            toast.error(error, '新建配置失败');
+            toast.error(error, '新建游戏配置失败');
             await reload();
           }}
         />
@@ -293,7 +293,7 @@ function CreateProfileDialog({
 
   return (
     <Modal
-      title="新建配置"
+      title="新建游戏配置"
       onClose={onClose}
       width={620}
       footer={

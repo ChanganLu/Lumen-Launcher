@@ -1,5 +1,50 @@
 # CHANGELOG
 
+## [1.0.0] - 2026-12-25
+
+### 界面语言：默认英文，可切换简体中文并持久化
+
+- **配置**：`LauncherConfig` 新增 `language: 'en' | 'zh'`（默认 **`en`**，保存于 `config.json`）；`sanitizeConfig` 非法值回退英文；`ConfigPatch` 支持 `language`；CLI `config set language en|zh`。
+- **设置页**：新增“语言 / Language”卡片（`LanguageCard`，`data-testid="language-en" / "language-zh"`）——点击立即生效、写入 `config.json`，下次启动保留；界面显示当前语言勾选状态。默认桌面端启动为英文。
+- **界面翻译实现**：
+  - 新增共享翻译模块 `packages/desktop/src/shared/i18nText.ts` + 词条表 `i18n-en.json`（约 1050 条，由界面中文源文本提取并与术语归一化/人工校对合并）；`renderer/i18n.ts` 通过 DOM 文本节点/属性（placeholder、title、aria-label、alt、option 文本）翻译与 `MutationObserver` 实现英文模式实时翻译；中文模式恢复原始中文文本，可反复切换（修复了第二次切回中文时未恢复已翻译节点的 bug）。
+  - `main.tsx` 启动即启用英文；`App.tsx` 根据 `config.language` 调用 `setUiLanguage`；原生文件/目录选择框标题与筛选器名称在 `main.ts` 按当前语言翻译（`translateUiText(..., context.config.language)`）。
+  - 递归扫描中英文切换时对 React 动态更新文本做原文追踪，避免重复翻译或回写错误。
+- **“配置”改名“游戏配置”**：导航项、页面标题、列表标题/空状态/按钮/新建与删除确认等主要文案改为“游戏配置”（英文对应 **Game Profiles / Game Profile / New Game Profile**），使含义更明确；其余复合用法（如“当前配置”等）仍按上下文翻译为 Profile。
+
+### Windows 可执行程序（.exe）打包
+
+- 引入 `electron-builder` 26.18（`packages/desktop` devDependency；`pnpm-workspace.yaml` 允许 `electron-winstaller` 构建）。
+- 新增打包配置（`packages/desktop/package.json` 的 `build` 字段）：
+  - `appId: com.changanlu.lumen-launcher`、`productName: Lumen Launcher`、`win.target: portable (x64)`、`asar: false`、`files: out/**/* + package.json`；
+  - `mac` / `linux` 也预置基础 target 配置（dmg/zip、AppImage/deb；未在对应平台构建验证）。
+  - 图标：生成 `packages/desktop/build/icon.ico`（多尺寸 16–256）与 `icon.png` 并用于应用/可执行文件图标。
+- **构建命令**：
+  - `pnpm dist`（= `pnpm --filter @lumen/desktop dist`）：先执行 renderer/main/preload 构建，再用 `scripts/dist.mjs` 调用 electron-builder 生成 **`packages/desktop/dist-win/Lumen-Launcher-1.0.0-portable.exe`**（便携单文件 EXE，约 106 MB）+ `dist-win/win-unpacked/`（免安装目录版，含 `Lumen Launcher.exe`）。
+  - `pnpm dist:dir`：只生成 `dist-win/win-unpacked/` 目录。
+  - `scripts/dist.mjs` 自动使用本机已安装 Electron 二进制目录（`require('electron')` 所在 `dist`，避免重复下载 Electron）；默认设置 `ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/` 以避免直连 GitHub 下载 NSIS/winCodeSign 超时（可通过环境变量覆盖）。
+- 未配置代码签名证书：构建输出无签名（Windows SmartScreen 可能提示未知发布者，属于预期）。
+- 版本号升至 **1.0.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent；进入首个 Release 版本）。
+
+### 验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 165 个测试全部通过**（`profile.test.ts` 增加 `language` 默认 en / zh / 非法值回退断言）。
+- **桌面端 E2E（全新临时目录，默认英文）通过**：
+  - 断言默认导航为 **Game Profiles**；切换中文后导航立即变为 **游戏配置** 且 `config.json` 的 `language` 为 `zh`（截图 `smoke-10-settings-zh.png`）；切回英文后恢复 **Game Profiles** 且 `language=en`；
+  - 之后再次切到中文，执行数据目录迁移并 `window.reload()`，重载后导航仍为“游戏配置”，验证下次启动保留；
+  - 空库提示、Microsoft Client ID 错误等既有断言更新为英文并通过；既有主题、实验性存储、导入服务端弹窗、资源库世界页等全部通过。
+  - 目检截图：默认英文的配置/设置页（`smoke-02-create-dialog.png`、`smoke-07-settings.png`）与中文设置页（`smoke-10-settings-zh.png`）显示正常。
+- **打包与 EXE 启动验证**：
+  - `pnpm dist` 成功生成 `packages/desktop/dist-win/Lumen-Launcher-1.0.0-portable.exe`（约 106 MB）与 `dist-win/win-unpacked/Lumen Launcher.exe`。
+  - 启动便携 EXE（`LUMEN_USER_DATA_DIR` 指向临时目录）：首次解压约 10–15 秒后窗口进程 `Lumen Launcher` 出现，并成功创建 `data/config.json`（其中 `"language": "en"`）；直接启动 `dist-win/win-unpacked/Lumen Launcher.exe` 也正常初始化数据目录。测试后已结束相关进程。
+
+### 已知限制（1.0.0）
+
+- 界面中英文切换通过渲染层 DOM 翻译实现（中文源文本仍保留在界面代码中作为词条键）；英文模式下极少数由核心/CLI 抛出的长诊断错误信息（未收入词条表的 LauncherError 文案）可能仍显示中文，个别动态拼接短句英文语序不够自然；欢迎后续按词条表继续润色。
+- 仅构建了 **Windows x64 便携 EXE**（未签名）；未生成 NSIS 安装程序/自动更新，也未在 macOS/Linux 实机构建或运行桌面端（Linux amd64 虚拟机中 `pnpm start` 未成功启动窗口，当前仅声称 Windows 10 x64 实机验证）。`mac`/`linux` 的 electron-builder 配置仅为预留，需在对应平台验证。
+- 便携 EXE 首次启动需解压到临时目录（约 10–15 秒，后续启动视系统缓存而定）；`dist-win/` 目录约 300 MB，已在 `.gitignore` 中忽略，不随 Git 提交（发布 Release 时作为附件上传）。
+- 无代码签名证书；SmartScreen 可能提示。Forge/NeoForge 客户端真实 GUI 启动、服务端控制台命令输入等既有事项仍在后续计划中。
+
 ## [0.9.0] - 2026-12-25
 
 ### 服务端常用配置编辑（保存后写入 server.properties 与启动命令）

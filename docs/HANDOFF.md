@@ -1,7 +1,36 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-25，版本 v0.9.0，分支 master）**
-> 新会话请先读下方“v0.9.0 交接”（服务端常用配置编辑：server.properties 与内存启动参数），再按需阅读 v0.8.x / v0.7.x / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-25，版本 v1.0.0，分支 master）**
+> 新会话请先读下方“v1.0.0 交接”（中英文界面默认英文、游戏配置改名与 Windows 便携 EXE 打包），再按需阅读 v0.9.0 / v0.8.x / v0.7.x / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v1.0.0 交接（2026-12-25：中英文界面（默认英文）+ Windows 便携 EXE）
+
+### 本轮完成内容
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 语言配置 | `LauncherConfig.language: 'en' \| 'zh'`，默认 **`en`**，保存于 `config.json`；`sanitizeConfig` 非法值回退英文；`ConfigPatch.language`；CLI `config set language en\|zh` | `core/src/config/config.ts`、`cli.ts` |
+| 中英文切换 | 共享翻译器 `translateUiText(text, language)` + 约 1050 条 zh→en 词条表（精确 + 最长优先片段替换 + 全角标点归一化）；渲染层 `renderer/i18n.ts` 通过 `MutationObserver` 翻译文本节点与 `placeholder/title/aria-label/alt` 属性，中文模式恢复原文，可反复切换；`main.tsx` 启动启用英文，`App.tsx` 随 `config.language` 调用 `setUiLanguage`；主进程原生文件/目录对话框标题与筛选器按当前语言翻译 | `desktop/src/shared/i18nText.ts`、`i18n-en.json`、`renderer/i18n.ts`、`main.tsx`、`App.tsx`、`main/main.ts` |
+| 设置页语言卡片 | `LanguageCard`：English / 简体中文按钮（`data-testid="language-en"` / `language-zh`），点击立即生效并写入 `config.json`，下次启动保留；toast 提示当前语言 | `renderer/pages/SettingsPage.tsx` |
+| “配置”改名“游戏配置” | 导航项、页面标题、新建/删除确认、空状态等主要文案改为“游戏配置”（英文 **Game Profiles / Game Profile / New Game Profile**） | `App.tsx`、`ProfilesPage.tsx`、`ProfileDetail.tsx` |
+| Windows 便携 EXE | `electron-builder` 26.18（devDependency；`pnpm-workspace.yaml` 允许 `electron-winstaller` 构建）；`packages/desktop/package.json` 的 `build`（appId `com.changanlu.lumen-launcher`、productName `Lumen Launcher`、输出 `dist-win`、`asar:false`、`files: out/**/* + package.json`、win portable x64、mac/linux 预留）；图标 `build/icon.ico`（16–256 多尺寸）与 `icon.png`；`scripts/dist.mjs` 先构建再用本机 Electron `dist` 目录（`--config.electronDist`）调用本地 electron-builder，默认 `ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`；根脚本 `pnpm dist` / `pnpm dist:dir` | `desktop/package.json`、`scripts/dist.mjs`、`build/*`、根 `package.json`、`pnpm-workspace.yaml` |
+| 版本号 | 0.9.0 → **1.0.0**（4 个 package.json、CLI、桌面端、默认 launcherVersion、User-Agent），进入首个 Release 版本；`.gitignore` 增加 `release/`、`dist-win/` | 根/包配置 |
+
+### 本轮验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 165 个测试全部通过**（`profile.test.ts` 新增 `language` 默认 `en` / `zh` / 非法值 `'fr'→'en'` 断言）。
+- **桌面端 E2E（全新临时目录，默认英文）通过**：默认导航 **Game Profiles**；设置页切到简体中文后导航立即变为 **游戏配置** 且 `config.json` 为 `language: "zh"`（截图 `smoke-10-settings-zh.png`）；切回英文恢复 **Game Profiles** 且 `language: "en"`；再次切到中文后执行数据目录迁移并 `window.reload()`，重载后导航仍为“游戏配置”（验证下次启动保留）；空库提示、Microsoft Client ID 错误等既有断言更新为英文并通过；既有主题/实验性存储/导入服务端弹窗/资源库世界页全部通过。目检截图 `smoke-02-create-dialog.png`、`smoke-07-settings.png`（英文）与 `smoke-10-settings-zh.png`（中文）显示正常。
+- **打包与 EXE 启动验证**：`pnpm dist` 成功生成 `packages/desktop/dist-win/Lumen-Launcher-1.0.0-portable.exe`（约 106 MB）与 `dist-win/win-unpacked/Lumen Launcher.exe`；以 `LUMEN_USER_DATA_DIR` 指向临时目录启动便携 EXE，首次解压约 10–15 秒后出现 `Lumen Launcher` 窗口进程并创建 `data/config.json`（`"language": "en"`）；直接运行 `win-unpacked/Lumen Launcher.exe` 也正常初始化；测试后已结束相关进程。未签名（`no code signing certificate configured`）。
+
+### 已知限制与下一步
+
+- 界面英文通过 DOM 翻译实现，中文源文本仍保留在 JSX/TS 中作为词条键；核心/CLI 抛出的长 `LauncherError` 文案未收入词条表的部分在英文模式可能仍显示中文；个别动态拼接短句英文语序略生硬（如 “Added and parsedMod”），后续可按词条表补整句润色。
+- **仅构建并验证了 Windows x64 便携 EXE（未签名）**；未生成 NSIS 安装程序/自动更新；未在 macOS/Linux 构建或运行桌面端（Linux amd64 虚拟机 `pnpm start` 未能启动窗口）；当前仅声称 **Windows 10 x64 实机验证**。`mac`/`linux` electron-builder 配置仅预留。
+- 便携 EXE 首次启动解压约 10–15 秒；`dist-win/`（约 300 MB）已 gitignore，不随 Git 提交，发布 GitHub Release 时作为附件上传（尚未 push / 创建 Release，等待用户确认）。
+- 本机旧的 `packages/desktop/release`、`packages/desktop/dist` 目录残留且可能被占用锁定，均已忽略；新构建统一输出 `packages/desktop/dist-win`。
+- 下一步：GitHub Release（tag `v1.0.0` + 上传便携 EXE）；后续可继续 Forge/NeoForge 客户端真实 GUI 启动验证、服务端控制台命令输入、英文词条润色、签名/安装包。
+
+---
 
 ## v0.9.0 交接（2026-12-25：服务端常用配置编辑）
 

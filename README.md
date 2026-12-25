@@ -37,6 +37,8 @@ Other network access is limited to public, official content APIs used to downloa
 - **Worlds in the library (path references, backups and seeds)**: "Worlds" is a type option in the Library type dropdown. The library can scan and record worlds from profiles (`saves/<world>`) and servers (`level-name`) **without copying or hashing large world folders**, reading the world seed from `level.dat` (Data.Seed or Data.WorldGenSettings.seed). If a world's `level.dat` contains no seed (or cannot be parsed), the seed can be entered manually (64-bit signed integer; shown with a manual badge, preserved across rescans and used when backing up — CLI `world set-seed` / `world backup --seed` / UI seed dialog and backup dialog input); when importing into another profile or a server, the target copies the world folder. Worlds can also be **backed up into the library** (`library/world-backups/<id>/world` with an index recording seed, size, file count, creation time and source); if the source game/server is currently running, the backup is refused by default and the UI/CLI requires an explicit risk confirmation (`强制备份` / `--force-running`) and marks the backup as forced-while-running. Backups can be restored to any profile or server. Existing targets are protected unless overwrite is explicitly enabled, and running targets are refused to avoid copying live saves.
 - **Experimental shared storage** (off by default): hard links / symbolic links into the resource library, gated behind a two-step confirmation with explicit risk text; turning it off restores real file copies.
 - **Directories & themes**: configurable data directory, library directory and per-profile instance directory; dark/light/system themes with five accent colors.
+- **UI language**: the desktop interface is in **English by default** and can be switched to Simplified Chinese in Settings → Language (immediately applied and persisted in `config.json` for the next launch; CLI `lumen config set language en|zh`). Game profiles are labeled **Game Profiles** / 游戏配置.
+- **Windows executable**: `pnpm dist` builds a self-contained Windows x64 portable executable (`packages/desktop/dist-win/Lumen-Launcher-1.0.0-portable.exe`, unsigned; `pnpm dist:dir` outputs the unpacked folder). macOS/Linux packaging targets are configured but not yet built or verified.
 
 ## Repository layout
 
@@ -64,7 +66,8 @@ pnpm install          # installs dependencies (see .npmrc for the Electron binar
 pnpm typecheck        # TypeScript type check
 pnpm test             # 165 unit/integration tests, no external network needed
 pnpm build            # builds CLI and desktop app
-pnpm start            # launches the Electron desktop app
+pnpm start            # launches the Electron desktop app (English UI by default)
+pnpm dist             # builds the Windows x64 portable .exe (output: packages/desktop/dist-win/)
 pnpm example:minimal  # create a 26.4.1 + Fabric profile, download, and launch to the main menu
 ```
 
@@ -79,7 +82,7 @@ For a personal Microsoft account, a device-code sign-in requires your own Azure 
 
 ## Status and limitations
 
-Work in progress, built for personal learning. Vanilla, Fabric, Forge and NeoForge client loaders are implemented (Forge/NeoForge installer, resolve, install and dry-run launch verified; a real GUI launch with these two loaders is still to be confirmed). Servers can be started/stopped while the launcher is running (desktop managed background process or CLI foreground); independent daemon/RCON, Paper/Purpur plugin management, Quilt, server-side shared hard links, full Microsoft account features beyond sign-in, and packaging/installers are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
+Work in progress, built for personal learning. Vanilla, Fabric, Forge and NeoForge client loaders are implemented (Forge/NeoForge installer, resolve, install and dry-run launch verified; a real GUI launch with these two loaders is still to be confirmed). Servers can be started/stopped while the launcher is running (desktop managed background process or CLI foreground). **Real-machine verification is currently claimed only on Windows 10 x64**; a Linux amd64 desktop test in a VMware VM failed to open a window, and macOS/Linux desktop builds are not verified. The Windows portable exe is unsigned (SmartScreen may warn), and idiomatic English for a few long backend diagnostic messages is still being refined. Independent daemon/RCON, Paper/Purpur plugin management, Quilt, server-side shared hard links, auto-update/installers and full Microsoft account features beyond sign-in are not implemented. Some developer documentation under `docs/` is written in Chinese; the English summary for reviewers is [docs/APP_REVIEW.md](docs/APP_REVIEW.md).
 
 ## Documentation
 

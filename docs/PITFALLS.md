@@ -260,3 +260,23 @@
 - **运行中禁止修改**：`LauncherContext.updateServerConfig` 检测 `serverRunner.isRunning(id)` 抛 `SERVER_RUNNING`——运行中的 Minecraft 服务端在停止时可能重写 `server.properties`，且内存/端口等只有重启生效；桌面端弹窗在运行中显示警告并禁用保存，CLI/后端同样返回可读错误。
 - **启动命令一致性（曾漏掉的点）**：`ServerRunner.start` 读取 `details.java` 作为 `-Xms/-Xmx`（显式 `--memory` 仅覆盖最大内存，min 取 `min(configMin, max)`）；`launchHint(details)` 不传 memoryMb 时使用保存配置。CLI `server accept-eula` 之前调用 `launchHint(details, javaMajor>=25 ? 4096 : 2048)` 导致保存的 2560MB 被显示成 4096MB——已改为 `launchHint(details)`。Forge/NeoForge 命令行同时有 `-Xms/-Xmx` 与 `@user_jvm_args.txt`，若文件内自设 `-Xmx` 会覆盖前者（UI 已提示）。
 - **不改 level-name**：`EditableServerProperties` 排除 `levelName`，避免在界面误改世界目录导致看起来“世界丢失”；`level-name` 仍只读展示。端口修改不做跨实例冲突检查（启动前端口探测负责报 `SERVER_PORT_IN_USE`）。
+
+## 39. 桌面端中英文切换：保留中文源文本作为词条的 DOM 翻译方案与坑
+
+- **方案**：渲染层 6000+ 行中文界面若逐处改 `t('key')` 工作量巨大，采用“中文源文本保留在 JSX/TS 中作为词条键 + 运行时 DOM 翻译”：`shared/i18nText.ts` 通过最长匹配的片段词条表（`i18n-en.json`，约 1050 条，含从 AST 提取的模板准静态片段、人工补齐/术语归一化）把文本与属性（`placeholder/title/aria-label/alt`）翻译为英文；`renderer/i18n.ts` 在英文模式遍历 DOM 并监听 `MutationObserver`（childList/characterData/attributes）翻译 React 后续更新；中文模式恢复原文。默认 `config.language = 'en'`，设置页 `LanguageCard` 切换后立即 `setUiLanguage` 并写入 `config.json`。
+- **关键坑**：
+  1. **反复切换丢原文追踪**：第一次 en→zh 时 `restoreChinese()` 清空了 `trackedText/trackedEls`，再次 zh→en 时 `originalText` WeakMap 仍有旧原文，但 `translateTextNode` 只在“新原文”分支才 `trackedText.add`，导致第二次 zh 切换无法恢复。修复：所有翻译分支都 `trackedText.add(node)` / `trackedEls.add(el)`。
+  2. **避免翻译循环**：MutationObserver 会收到自己写 DOM 产生的变更；`translateTextNode` 通过 `originalText` 判断当前值是否已等于 `translate(original, 'en')`，相等则跳过写入；React 主动更新文本时（当前值不等于原文也不等于译文）刷新原文并重新翻译，避免重复翻译或旧译文覆盖新内容。
+  3. **整句 vs JSX 拆分节点**：JSX `<span>模组（{n}）</span>` 会渲染成多个文本节点，片段字典包含“模组（”等半句并统一处理全角标点；模板字符串（toast 等）按准静态片段逐段替换，偶尔缺少空格/语序略生硬（例如 “Added and parsedMod”），可后续加整句词条润色。核心 `LauncherError` 长句未收录时会保留中文。
+  4. **HTML 实体键**：JSX 文本 `&lt;名称&gt;` 在 AST 提取中是 `&lt;...&gt;`，DOM `nodeValue` 已是 `<...>`；建词条表时需对键做 HTML 实体解码再合并，否则匹配不到。
+  5. **原生对话框标题**：渲染层传给主进程 `dialog.pickFile/pickDirectory` 的中文 title/filter 名称不经过 DOM，主进程需要按 `context.config.language` 用同一个 `translateUiText` 本地化。
+  6. **E2E 默认英文**：所有中文文案断言（空库提示、Microsoft Client ID 错误等）需改为英文或按语言切换后断言；英文 toast 来自核心错误时需把对应词条加入字典（如“尚未配置 Microsoft 应用 Client ID”）。
+  7. 用 MyMemory 批量翻译词条时匿名额度在约 680 条后触发 429（`YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY`），剩余条目需人工补译；自动翻译技术术语（Server side/Module/Resource Package/Configuration）需统一术语归一化（Server/Mod/Resource pack/Profile）。
+
+## 40. electron-builder 打包便携 EXE：electronDist、镜像与文件锁
+
+- **配置**：`packages/desktop/package.json` 增加 `build` 配置（`productName: Lumen Launcher`、`win.target portable x64`、`directories.output: dist-win`、`files: out/**/* + package.json`、图标 `build/icon.ico`、`mac`/`linux` 预留）；`scripts/dist.mjs` 先运行 `build.mjs` 再调用本地 `electron-builder` CLI。
+- **避免重复下载 Electron**：`scripts/dist.mjs` 用 `path.dirname(require('electron'))` 得到本机 Electron `dist` 目录并传 `--config.electronDist=<dir>`，否则 electron-builder 会从 GitHub 再下 100+MB Electron；注意安装 electron-builder 后 pnpm 可能产生带 peer 的 Electron 副本（如 `electron@45.8.2_supports-color@...`），若该副本缺 `dist`，`require('electron')` 甚至触发运行时下载，需保证 `packages/desktop/node_modules/electron` 指向的副本已执行 electron postinstall（本地可复制已有 `electron@45.8.2/.../dist` 与 `path.txt`）。`pnpm-workspace.yaml` 的 `allowBuilds` 需包含 `electron-winstaller: true`（pnpm 会写入占位提示）。
+- **NSIS 工具下载超时**：portable target 需要 `7zip`/`nsis`/`nsis-resources`；直连 GitHub 报 `connect ETIMEDOUT`。在 dist 脚本中默认设置 `ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`（环境变量已存在时不覆盖）后成功下载并生成便携 EXE。
+- **app.asar 被占用**：重复构建时 electron-builder 清理旧输出目录报 `EBUSY: resource busy or locked, unlink '...\resources\app.asar'`（且目录无法删除/重命名，可能由杀毒扫描/索引锁定 `.asar`）。处理：配置 `asar: false`（打包为 `resources/app` 目录）并更换全新输出目录（本仓库用 `dist-win`，在 `.gitignore` 中忽略）；旧的锁定目录只能待进程释放后清理。asar 关闭不影响功能，只是启动略慢。
+- **验证**：便携 EXE 首次启动会先解压到临时目录，约 10–15 秒后窗口进程出现并创建 `data/config.json`；验证时要等待足够时间（不要 8 秒就判定失败），测试后结束 `Lumen*` 进程。未配置签名证书：`no code signing certificate configured, signing is skipped`，SmartScreen 提示属正常。

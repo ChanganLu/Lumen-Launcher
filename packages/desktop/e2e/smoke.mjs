@@ -170,7 +170,7 @@ try {
     await window.click('[data-testid="import-library-mod-btn"]');
     await window.waitForSelector('[data-testid="library-picker-search"]');
     await window.waitForFunction(
-      () => document.querySelector('.modal')?.textContent?.includes('资源库中还没有模组对象'),
+      () => document.querySelector('.modal')?.textContent?.includes('Not yet in the Library'),
       { timeout: 15000 },
     ).catch(async () => {
       const pickerText = await window.textContent('.modal');
@@ -206,11 +206,26 @@ try {
     await window.click('[data-testid="accent-emerald"]');
     await window.waitForFunction(() => document.documentElement.dataset.theme === 'dark' && document.documentElement.dataset.accent === 'emerald');
 
+    // 4.1.1 界面语言：默认英文；切换中文立即生效并写入 config.json；切回英文
+    const navEn = await window.textContent('[data-testid="nav-profiles"]');
+    if (!navEn?.includes('Game Profiles')) throw new Error(`默认界面语言应为英文，实际导航文本：${navEn}`);
+    await window.click('[data-testid="language-zh"]');
+    await window.waitForFunction(() => document.querySelector('[data-testid="nav-profiles"]')?.textContent?.includes('游戏配置'), { timeout: 10000 });
+    cfgRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+    if (cfgRaw.language !== 'zh') throw new Error('切换中文后 config.json 中 language 应为 zh');
+    await window.waitForTimeout(300);
+    await shot(window, 'settings-zh');
+    await window.click('[data-testid="language-en"]');
+    await window.waitForFunction(() => document.querySelector('[data-testid="nav-profiles"]')?.textContent?.includes('Game Profiles'), { timeout: 10000 });
+    cfgRaw = JSON.parse(await fsp.readFile(path.join(dataDir, 'config.json'), 'utf8'));
+    if (cfgRaw.language !== 'en') throw new Error('切回英文后 config.json 中 language 应为 en');
+    log('界面语言：默认英文、切换中文立即生效并写入 config.json、切回英文');
+
     // 4.2 账号：Microsoft 正版（未配置 Client ID 时给出可读错误）
     await window.click('[data-testid="account-mode-microsoft"]');
     await window.waitForSelector('[data-testid="ms-client-id-input"]');
     await window.click('[data-testid="ms-login-btn"]');
-    await window.waitForFunction(() => Array.from(document.querySelectorAll('.toast-error .toast-message')).some((el) => (el.textContent ?? '').includes('尚未配置 Microsoft 应用 Client ID')), { timeout: 15000 });
+    await window.waitForFunction(() => Array.from(document.querySelectorAll('.toast-error .toast-message')).some((el) => (el.textContent ?? '').includes('Microsoft application Client ID is not configured')), { timeout: 15000 });
     await window.waitForSelector('[data-testid="account-card"]');
     await shot(window, 'account-microsoft');
     log('正版账号：未配置 Client ID 时提示了可读错误');
@@ -307,6 +322,12 @@ try {
       throw new Error(`恢复默认资源库目录失败：${JSON.stringify(resetResult)}`);
     }
 
+    // 8.1 语言持久化：切到中文后再切换数据目录并重新加载，重载后应仍为中文
+    await window.click('[data-testid="nav-settings"]');
+    await window.waitForSelector('[data-testid="language-zh"]');
+    await window.click('[data-testid="language-zh"]');
+    await window.waitForFunction(() => document.querySelector('[data-testid="nav-profiles"]')?.textContent?.includes('游戏配置'), { timeout: 10000 });
+
     // 9. 更改数据目录（迁移并重新加载）
     const movedData = path.join(tempRoot, 'data-moved');
     const switchResult = await window.evaluate(async (dir) => {
@@ -322,6 +343,10 @@ try {
     await window.reload();
     await window.waitForSelector('.app-shell', { timeout: 30000 });
     await window.waitForSelector('[data-testid="profile-row-ui-smoke"]', { timeout: 15000 });
+    await window.waitForFunction(() => document.querySelector('[data-testid="nav-profiles"]')?.textContent?.includes('游戏配置'), { timeout: 10000 }).catch(async () => {
+      const navAfterReload = await window.textContent('[data-testid="nav-profiles"]');
+      throw new Error(`重新加载后界面语言未保留为中文：${navAfterReload}`);
+    });
     const newDataDirShown = await window.evaluate(async () => {
       const res = await window.lumen.invoke('app.info');
       return res.ok ? res.result.dataDir : null;

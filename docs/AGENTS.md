@@ -8,7 +8,7 @@
 - Windows 10+（优先支持）；内核 `@lumen/core` 不依赖任何平台专有 API，只使用 `node:` 内置模块与 `fflate`，macOS / Linux 下同一套代码可运行（见“跨平台说明”）。
 - 桌面端为 Electron 45。Electron 二进制默认从 GitHub 下载，本仓库 `.npmrc` 已配置 `electron_mirror=https://npmmirror.com/mirrors/electron/`。若 `pnpm install` 后 `packages/desktop/node_modules/electron/dist` 不存在，可手动执行：
   `cd packages/desktop/node_modules/electron && ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ node install.js`
-- pnpm 12 已忽略 `package.json` 的 `pnpm.onlyBuiltDependencies`，构建脚本白名单位于 `pnpm-workspace.yaml` 的 `allowBuilds`（当前为 `esbuild`、`electron`）。
+- pnpm 12 已忽略 `package.json` 的 `pnpm.onlyBuiltDependencies`，构建脚本白名单位于 `pnpm-workspace.yaml` 的 `allowBuilds`（当前为 `esbuild`、`electron`、`electron-winstaller`）。
 
 ## 常用命令
 
@@ -21,7 +21,8 @@
 | 构建 CLI | `pnpm build:cli` → `packages/cli/dist/cli.mjs` |
 | 构建桌面端 | `pnpm build:desktop` → `packages/desktop/out/{main.cjs,preload.cjs,renderer/}` |
 | 启动桌面端 | `pnpm start`（前置 `pnpm build:desktop`） |
-| 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时目录：通过 `LUMEN_USER_DATA_DIR` 隔离 Electron userData 与初始数据目录，覆盖配置/模组/主题/账号/共享存储/资源库与数据目录迁移）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录（`LUMEN_DATA_DIR`）做深色/浅色主题视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
+| 打包 Windows 便携 EXE | `pnpm dist`（= `pnpm --filter @lumen/desktop dist`，输出 `packages/desktop/dist-win/Lumen-Launcher-1.0.0-portable.exe` 与 `dist-win/win-unpacked/`，已 gitignore）；`pnpm dist:dir` 仅生成 `win-unpacked` 目录。使用 `scripts/dist.mjs`：本机 Electron 二进制作 `electronDist`、默认 `ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`（见 PITFALLS #40） |
+| 桌面端 E2E（Playwright 驱动 Electron） | `pnpm e2e`（全新临时目录：通过 `LUMEN_USER_DATA_DIR` 隔离 Electron userData 与初始数据目录，默认英文界面，覆盖游戏配置/模组/主题/中英文切换与重载持久化/账号/共享存储/资源库与数据目录迁移）；`LUMEN_E2E_DATA_DIR=<dir> pnpm e2e` 复用数据目录（`LUMEN_DATA_DIR`）做深色/浅色主题视觉巡检；截图输出到 `packages/desktop/e2e/artifacts/`（已 gitignore） |
 | CLI | `pnpm lumen -- <命令>`，或 `node packages/cli/dist/cli.mjs [--data-dir <dir>] <命令>`；`lumen --help` 查看全部命令；正版账号：`lumen config set ms-client-id <ID>` 后 `lumen account login [--expected-name N --expected-uuid U]`，`lumen account list|status|use|refresh|remove`（详见 `docs/MSA_LOGIN.md`）；服务端 `server start/import-profile/config`；世界 `world scan/list/import-profile/import-server/remove/backup/backups/restore/restore-server/delete-backup/set-seed`（`backup --seed`、`set-seed <ID> --clear`） |
 | 最小示例 | `pnpm example:minimal`（见下） |
 
@@ -47,7 +48,7 @@ packages/
     src/
       errors.ts             LauncherError（message + suggestion）与 UserFacingError
       platform.ts           OS/架构探测、安全路径拼接
-      config/config.ts      LauncherConfig 默认值、读写、defaultDataDir()（含 account.type、auth.msClientId、libraryDir、appearance.theme/accent）
+      config/config.ts      LauncherConfig 默认值、读写、defaultDataDir()（含 language: en|zh 默认 en、account.type、auth.msClientId、libraryDir、appearance.theme/accent）
       fsutil.ts             copyDirectory / isSubPath（数据目录、资源库迁移用）
       auth/accountStore.ts  accounts.json 账号存储（列表/活跃账号，令牌以 SecretCipher 加密，默认 plain: 前缀）
       auth/microsoft.ts     Microsoft OAuth 2.0 设备码客户端（devicecode / 轮询 / refresh，AADSTS 错误映射）
@@ -88,9 +89,14 @@ packages/
     src/main/main.ts        主进程：窗口、IPC（lumen:invoke）、事件推送（lumen:event）
     src/preload/preload.ts  contextBridge 暴露 window.lumen（invoke + onEvent）
     src/shared/api.ts       IPC 方法与事件类型
-    src/renderer/           React 19 + Vite 渲染进程（配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog；LibraryPickerDialog；ImportProfileServerDialog；ServerConfigDialog 服务器常用配置弹窗；WorldsSection 导出 WorldsPanel；服务端卡片启动/停止/控制台）
+    src/shared/i18nText.ts + i18n-en.json  中→英界面翻译器（translateUiText：精确 + 最长优先片段匹配 + 全角标点归一化；约 1050 条词条，中文源文本即键）
+    src/renderer/i18n.ts    渲染层 DOM 翻译（initI18n/setUiLanguage；MutationObserver 翻译文本与 placeholder/title/aria-label/alt，中文模式恢复原文，可反复切换）
+    src/renderer/           React 19 + Vite 渲染进程（游戏配置 / 服务端 / 资源库 / 设置四页；LocalImportDialog；LibraryPickerDialog；ImportProfileServerDialog；ServerConfigDialog 服务器常用配置弹窗；WorldsSection 导出 WorldsPanel；LanguageCard 语言切换；服务端卡片启动/停止/控制台）
     scripts/build.mjs       Vite 构建 renderer + esbuild 打包 main/preload 为 CJS
-    e2e/smoke.mjs           Playwright Electron 冒烟测试与截图
+    scripts/dist.mjs        electron-builder 打包脚本（pnpm dist / dist:dir；本地 Electron dist + 默认 npmmirror binaries 镜像；输出 dist-win，asar:false）
+    build/icon.ico, icon.png  应用/EXE 图标
+    dist-win/               打包输出（便携 EXE + win-unpacked；已 gitignore，不提交）
+    e2e/smoke.mjs           Playwright Electron 冒烟测试与截图（默认英文；含中英文切换与重载持久化）
 docs/                       HANDOFF.md / AGENTS.md / PITFALLS.md / MSA_LOGIN.md（Azure Client ID 注册与正版登录指引）/ APP_REVIEW.md（英文，面向 Mojang 应用审批的说明）
 scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 ```
@@ -115,7 +121,7 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
   - `fsutil.test.ts`：copyDirectory 递归复制、skip、取消、自身/子目录保护、符号链接重建。
   - `integration.test.ts`：用本地 HTTP 服务模拟完整 Mojang + Fabric + Modrinth + Microsoft/Xbox 生态（自定义 FetchLike 按 pathname 路由，POST 路由解析请求体），端到端覆盖：创建配置→自动选 release 版本与依赖→beta-only 失败与手动覆盖→类型不匹配/重复/加载器不兼容→安装→校验缓存→篡改/缺失/多余文件与损坏对象修复→实验性共享存储开启/关闭→重建索引不删除→dry-run 启动命令与旧版 natives 解压→自定义实例目录→资源库目录迁移/切回→正版设备码登录→dry-run 正版启动参数与日志脱敏→大版本匹配与任意版本强制覆盖（forceReasons）。
 - 预期输出：`Test Files 17 passed (17)`，`Tests 165 passed (165)`。
-- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：新建 Fabric 配置、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框（等待适用侧解析、sodium 不再显示未知、点击是/否滑块后摘要变化）与新建弹窗、资源库导入按钮/重建索引/类型下拉选择“世界”后显示世界与备份区域。
+- 桌面端 `pnpm e2e` 驱动真实 Electron 窗口：默认英文界面下新建 Fabric 游戏配置（Game Profiles）、按名字添加 sodium 并读回自动选中的具体版本、展开手动覆盖列表、从资源库导入模组弹窗空库提示（Not yet in the Library）、两步确认开启实验性共享存储再关闭并校验 config.json、服务端“从配置导入服务端”对话框（等待适用侧解析、sodium 不再显示未知、点击是/否滑块后摘要变化）与新建弹窗、资源库导入按钮/重建索引/类型下拉选择“世界”后显示世界与备份区域；设置页切换简体中文导航立即变为“游戏配置”且 config.json `language=zh`、切回英文、再次切中文后数据目录迁移并 reload 仍保持中文；账号错误 toast 英文断言。
 - 类型检查：`pnpm typecheck` 无输出（退出码 0）。
 
 ## 关键约定
@@ -139,12 +145,14 @@ scripts/minimal-example.mjs 最小示例脚本（调用 CLI）
 - **EULA 永不静默接受**：`ServerManager.create` 只写 `eula=false` 模板与 `server.properties` 模板；`acceptEula` 必须收到 `{confirmed:true}` 且 UI 中需勾选复选框；CLI 需 `--yes`。
 - **锁文件即 Profile**：`profiles/<id>.json` 固定字段顺序、pretty JSON，包含 `mods/resourcepacks` 的用户声明（含 `mode: auto|pinned`、`channel`、`pinnedVersionId`）与 `locked` 解析结果（生效版本、全部 classpath 库及哈希、资源索引、模组实际版本/哈希/URL）。修改声明字段后若解析失败，配置仍会保存但 `locked` 被移除，UI 会展示错误并允许展开手动覆盖。
 - **临时文件命名**：所有原子写使用 `*.tmp-<pid>-<random>`，避免并发写冲突。主进程中 `LauncherContext` 通过缓存的 Promise 单例初始化。
+- **界面语言（i18n，默认英文）**：`config.language: en|zh` 默认 `en`。中文源文本保留在 JSX/TS 中作为词条键，不要为新增界面文案逐个改成 key；新增中文文案后需把对应词条加入 `packages/desktop/src/shared/i18n-en.json`（长动态句用片段词条或以完整模板为准，HTML 实体键需解码后匹配），否则英文模式会残留中文。渲染层 `setUiLanguage` 依据 `config.language` 切换并在英文模式用 MutationObserver 翻译 DOM；主进程原生对话框标题需按 `context.config.language` 调用 `translateUiText`。切换语言时注意 `trackedText/trackedEls` 追踪（重复切换 en→zh→en→zh 必须仍能恢复中文，见 PITFALLS #39）。
+- **Windows 打包**：`pnpm dist`（portable x64）输出 `packages/desktop/dist-win/Lumen-Launcher-<version>-portable.exe` 与 `win-unpacked/`，均被 `.gitignore` 忽略；`packages/desktop/package.json` 的 `build` 配置 `asar:false`、`directories.output: dist-win`（旧 `dist`/`release` 目录可能被占用锁定，不要作为输出）。修改 Electron 依赖或 electron-builder 后若 `require('electron')` 指向缺 `dist` 的 pnpm peer 副本，会导致打包/启动失败，需保证本地 electron 二进制已就绪；打包与镜像坑见 PITFALLS #40。仅声称 Windows 10 x64 实机验证。
 - **前端不直接依赖 core 的运行时值**：renderer 仅通过 `window.lumen.invoke/onEvent`（preload script + IPC）调用主进程；只从 `@lumen/core` 导入类型（`import type`，Vite 编译后擦除）；主题/强调色等枚举常量在 renderer 侧以字面量再声明，避免把 Node 模块打进浏览器包（PITFALLS #16）。
 
 ## 数据目录布局（默认 `%APPDATA%\LumenLauncher\data`，可由 `LUMEN_DATA_DIR` 覆盖）
 
 ```
-config.json                 用户配置（下载源、实验性开关、CurseForge Key、Java、账号类型/离线用户名、auth.msClientId、libraryDir、appearance、并发数）
+config.json                 用户配置（language: en|zh 默认 en、下载源、实验性开关、CurseForge Key、Java、账号类型/离线用户名、auth.msClientId、libraryDir、appearance、并发数）
 accounts.json               Microsoft 正版账号（公开身份 + plain: 前缀密文令牌；权限尽量 0600；不可分享）
 profiles/<id>.json          Profile 锁文件（人类可读 JSON；可含 instanceDir 自定义实例目录）
 library/objects/<xx>/<hash> 内容寻址资源库（sha1 为主键；sha256-only 如 Paper 用 sha256）

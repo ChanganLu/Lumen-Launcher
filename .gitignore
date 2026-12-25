@@ -9,3 +9,5 @@ test-results/
 playwright-report/
 *.tsbuildinfo
 **/e2e/artifacts/
+release/
+dist-win/

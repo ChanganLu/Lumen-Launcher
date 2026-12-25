@@ -58,7 +58,7 @@ export function ProfileDetail(props: ProfileDetailProps) {
     setActiveJobId(jobId);
     try {
       await call<Profile>('profiles.resolve', { id: profile.id, jobId });
-      toast.success('已重新解析配置并更新锁文件');
+      toast.success('已重新解析游戏配置并更新锁文件');
     } catch (error) {
       toast.error(error, '解析失败');
     } finally {
@@ -159,11 +159,11 @@ export function ProfileDetail(props: ProfileDetailProps) {
   const deleteProfile = async () => {
     try {
       await call('profiles.delete', { id: profile.id });
-      toast.info(`已删除配置「${profile.name}」（实例目录与资源库对象保持不变）`);
+      toast.info(`已删除游戏配置「${profile.name}」（实例目录与资源库对象保持不变）`);
       setConfirmDelete(false);
       onDeleted();
     } catch (error) {
-      toast.error(error, '删除配置失败');
+      toast.error(error, '删除游戏配置失败');
       setConfirmDelete(false);
     }
   };
@@ -240,7 +240,7 @@ export function ProfileDetail(props: ProfileDetailProps) {
             打开实例目录
           </button>
           <button className="btn btn-small btn-ghost-danger" onClick={() => setConfirmDelete(true)} disabled={running} data-testid="delete-profile-btn">
-            删除配置
+            删除游戏配置
           </button>
           <span className="toolbar-spacer" />
           <span className="muted small">{lock ? `锁文件更新于 ${formatTime(lock.resolvedAt)}` : '尚未解析'}</span>
@@ -276,12 +276,12 @@ export function ProfileDetail(props: ProfileDetailProps) {
 
       {confirmDelete ? (
         <ConfirmDialog
-          title="删除配置"
+          title="删除游戏配置"
           danger
-          confirmLabel="删除配置"
+          confirmLabel="删除游戏配置"
           message={
             <>
-              确认删除配置「{profile.name}」？仅删除锁文件（profiles/{profile.id}.json）；实例目录与资源库对象<strong>不会被删除</strong>，资源库也永远不会根据引用计数自动清理文件。
+              确认删除游戏配置「{profile.name}」？仅删除锁文件（profiles/{profile.id}.json）；实例目录与资源库对象<strong>不会被删除</strong>，资源库也永远不会根据引用计数自动清理文件。
             </>
           }
           onConfirm={() => void deleteProfile()}
@@ -291,7 +291,7 @@ export function ProfileDetail(props: ProfileDetailProps) {
 
       {renameOpen ? (
         <Modal
-          title="重命名配置"
+          title="重命名游戏配置"
           width={420}
           onClose={() => setRenameOpen(false)}
           footer={

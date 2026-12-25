@@ -20,13 +20,14 @@ import {
   type ServerType,
 } from '@lumen/core';
 import type { ApiResult, LumenEvent } from '../shared/api';
+import { translateUiText } from '../shared/i18nText';
 
 app.setName('LumenLauncher');
 // 测试/多环境时可覆盖 Electron 的 userData 目录（用于存放“当前数据目录”指针文件）
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.9.0';
+const APP_VERSION = '1.0.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -154,8 +155,9 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
     case 'app.info':
       return buildAppInfo(context);
     case 'dialog.pickDirectory': {
+      const uiLang = context.config.language === 'zh' ? 'zh' : 'en';
       const dialogOptions = {
-        title: typeof params.title === 'string' ? params.title : '选择文件夹',
+        title: typeof params.title === 'string' ? translateUiText(params.title, uiLang) : uiLang === 'zh' ? '选择文件夹' : 'Choose folder',
         defaultPath: typeof params.defaultPath === 'string' ? params.defaultPath : undefined,
         properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[],
       };
@@ -164,15 +166,16 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
       return result.filePaths[0]!;
     }
     case 'dialog.pickFile': {
+      const uiLang = context.config.language === 'zh' ? 'zh' : 'en';
       const rawFilters = Array.isArray(params.filters) ? (params.filters as { name?: unknown; extensions?: unknown }[]) : [];
       const filters = rawFilters
         .filter((f) => Array.isArray(f?.extensions))
         .map((f) => ({
-          name: typeof f.name === 'string' ? f.name : '文件',
+          name: typeof f.name === 'string' ? translateUiText(f.name, uiLang) : uiLang === 'zh' ? '文件' : 'Files',
           extensions: (f.extensions as unknown[]).filter((e): e is string => typeof e === 'string'),
         }));
       const dialogOptions = {
-        title: typeof params.title === 'string' ? params.title : '选择文件',
+        title: typeof params.title === 'string' ? translateUiText(params.title, uiLang) : uiLang === 'zh' ? '选择文件' : 'Choose file',
         defaultPath: typeof params.defaultPath === 'string' ? params.defaultPath : undefined,
         properties: ['openFile'] as 'openFile'[],
         filters: filters.length > 0 ? filters : undefined,
