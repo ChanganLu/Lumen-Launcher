@@ -26,9 +26,9 @@
 
 - 界面英文通过 DOM 翻译实现，中文源文本仍保留在 JSX/TS 中作为词条键；核心/CLI 抛出的长 `LauncherError` 文案未收入词条表的部分在英文模式可能仍显示中文；个别动态拼接短句英文语序略生硬（如 “Added and parsedMod”），后续可按词条表补整句润色。
 - **仅构建并验证了 Windows x64 便携 EXE（未签名）**；未生成 NSIS 安装程序/自动更新；未在 macOS/Linux 构建或运行桌面端（Linux amd64 虚拟机 `pnpm start` 未能启动窗口）；当前仅声称 **Windows 10 x64 实机验证**。`mac`/`linux` electron-builder 配置仅预留。
-- 便携 EXE 首次启动解压约 10–15 秒；`dist-win/`（约 300 MB）已 gitignore，不随 Git 提交，发布 GitHub Release 时作为附件上传（尚未 push / 创建 Release，等待用户确认）。
+- 便携 EXE 首次启动解压约 10–15 秒；`dist-win/`（约 300 MB）已 gitignore，不随 Git 提交，已作为附件上传至 GitHub Release。**v1.0.0 已发布**：`main` 与标签 `v1.0.0` 已推送，Release 地址 <https://github.com/ChanganLu/Lumen-Launcher/releases/tag/v1.0.0>（附件 `Lumen-Launcher-1.0.0-portable.exe`，SHA-256 `6e0712a6c4d7556f4216a7bf4dccde3b5a2930d6a2e596eccb888122b56e4555`）。
 - 本机旧的 `packages/desktop/release`、`packages/desktop/dist` 目录残留且可能被占用锁定，均已忽略；新构建统一输出 `packages/desktop/dist-win`。
-- 下一步：GitHub Release（tag `v1.0.0` + 上传便携 EXE）；后续可继续 Forge/NeoForge 客户端真实 GUI 启动验证、服务端控制台命令输入、英文词条润色、签名/安装包。
+- 后续可继续 Forge/NeoForge 客户端真实 GUI 启动验证、服务端控制台命令输入、英文词条润色、签名/安装包；发布新版本时先 `pnpm dist` 再用 `git tag` + GitHub Release 上传 EXE。
 
 ---
 
