@@ -226,14 +226,18 @@ export class ServerRunner {
       });
     }
     const launch = await this.resolveLaunch(details);
-    const memoryMb = options.memoryMb && options.memoryMb >= 256 ? Math.round(options.memoryMb) : (details.javaMajor ?? 21) >= 25 ? 4096 : 2048;
+    const configMaxMb = details.java?.maxMemoryMb ?? ((details.javaMajor ?? 21) >= 25 ? 4096 : 2048);
+    const configMinMb = details.java?.minMemoryMb ?? 512;
+    const overrideMax = options.memoryMb && options.memoryMb >= 256 ? Math.round(options.memoryMb) : undefined;
+    const maxMemoryMb = overrideMax ?? configMaxMb;
+    const minMemoryMb = Math.min(configMinMb, maxMemoryMb);
     const javaResult = await this.javaService().ensureJava({
       required: { majorVersion: details.javaMajor ?? 21 },
       autoDownload: true,
     });
     const javaPath = javaResult.java.path;
 
-    const memoryArgs = [`-Xms${Math.min(512, memoryMb)}M`, `-Xmx${memoryMb}M`];
+    const memoryArgs = [`-Xms${minMemoryMb}M`, `-Xmx${maxMemoryMb}M`];
     const args = launch.jarFile
       ? [...memoryArgs, '-jar', launch.jarFile, 'nogui']
       : [...memoryArgs, ...(launch.hasUserJvmArgs ? ['@user_jvm_args.txt'] : []), `@${launch.argsFile}`, 'nogui'];
@@ -304,7 +308,7 @@ export class ServerRunner {
         this.appendLog(rs, `[Lumen] 警告：模组 ${mod.title}（${mod.filename}）是手动强制覆盖的不匹配版本（${mod.forceReasons.join('；')}），服务端可能因此报错。`);
       }
     }
-    this.appendLog(rs, `[Lumen] 启动服务端「${details.name}」端口 ${details.port} · Java ${javaResult.java.version}（${javaPath}）`);
+    this.appendLog(rs, `[Lumen] 启动服务端「${details.name}」端口 ${details.port} · 内存 ${minMemoryMb}–${maxMemoryMb} MB · Java ${javaResult.java.version}（${javaPath}）`);
     this.publish(rs);
 
     const attachReader = (stream: NodeJS.ReadableStream | null | undefined) => {

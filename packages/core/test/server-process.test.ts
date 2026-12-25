@@ -104,6 +104,24 @@ describe('ServerRunner：启动/就绪/停止与错误检查', () => {
       eulaState: 'accepted',
       port: 25565,
       levelName: 'world',
+      properties: {
+        port: 25565,
+        motd: 'A Minecraft Server',
+        onlineMode: true,
+        maxPlayers: 20,
+        viewDistance: 10,
+        simulationDistance: 10,
+        difficulty: 'easy',
+        gamemode: 'survival',
+        pvp: true,
+        whiteList: false,
+        enforceWhitelist: false,
+        allowFlight: false,
+        enableCommandBlock: false,
+        spawnProtection: 16,
+        levelName: 'world',
+      },
+      java: { minMemoryMb: 512, maxMemoryMb: 2048 },
     } as ServerDetails;
     fake = new FakeChild();
     capturedArgs = [];
@@ -180,6 +198,22 @@ describe('ServerRunner：启动/就绪/停止与错误检查', () => {
     expect(stopped.exitCode).toBe(0);
     expect(runner.isRunning('srv1')).toBe(false);
     expect((await runner.waitForExit('srv1')).state).toBe('stopped');
+  });
+
+  it('未传 memoryMb 时使用服务端保存的内存配置（-Xms/-Xmx）；--memory 覆盖最大内存', async () => {
+    const configured = makeRunner({ getServer: async () => ({ ...details, java: { minMemoryMb: 768, maxMemoryMb: 2560 } }) });
+    await configured.start('srv1');
+    expect(capturedArgs).toEqual(expect.arrayContaining(['-Xms768M', '-Xmx2560M']));
+    fake.emit('exit', 0, null);
+    await configured.waitForExit('srv1');
+
+    // 使用新的假子进程测试显式 memoryMb 覆盖最大内存
+    fake = new FakeChild();
+    capturedArgs = [];
+    const overridden = makeRunner({ getServer: async () => ({ ...details, java: { minMemoryMb: 768, maxMemoryMb: 2560 } }) });
+    await overridden.start('srv1', { memoryMb: 6144 });
+    expect(capturedArgs).toEqual(expect.arrayContaining(['-Xms768M', '-Xmx6144M']));
+    await overridden.stop('srv1', { force: true });
   });
 
   it('就绪前异常退出记录为启动失败并保留错误信息', async () => {

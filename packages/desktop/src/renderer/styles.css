@@ -2269,3 +2269,19 @@ summary:focus-visible {
 .version-option.mismatch-option:hover {
   opacity: 1;
 }
+
+/* 服务器配置弹窗 */
+.form-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-top: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.config-command-preview {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.5;
+}

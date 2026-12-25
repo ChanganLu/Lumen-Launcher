@@ -26,7 +26,7 @@ app.setName('LumenLauncher');
 if (process.env.LUMEN_USER_DATA_DIR?.trim()) {
   app.setPath('userData', path.resolve(process.env.LUMEN_USER_DATA_DIR.trim()));
 }
-const APP_VERSION = '0.8.0';
+const APP_VERSION = '0.9.0';
 
 let mainWindow: BrowserWindow | null = null;
 let ctxPromise: Promise<LauncherContext> | null = null;
@@ -408,6 +408,10 @@ async function handleInvoke(method: string, params: IpcParams): Promise<unknown>
     case 'servers.acceptEula': {
       const id = asString(params.id, 'id');
       return context.acceptServerEula(id, { confirmed: params.confirmed === true });
+    }
+    case 'servers.updateConfig': {
+      const id = asString(params.id, 'id');
+      return context.updateServerConfig(id, params.patch as never);
     }
     case 'servers.delete': {
       const id = asString(params.id, 'id');

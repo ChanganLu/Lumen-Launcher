@@ -81,6 +81,7 @@ import {
   type StartServerOptions,
   type StopServerOptions,
 } from './server/serverRunner';
+import type { ServerConfigPatch } from './server/serverConfig';
 
 export const LAUNCHER_NAME = 'lumen-launcher';
 
@@ -273,7 +274,7 @@ export class LauncherContext {
     this.dataDir = path.resolve(options.dataDir);
     this.platform = options.platform ?? detectPlatform();
     this.logger = options.logger ?? silentLogger;
-    this.launcherVersion = options.launcherVersion ?? '0.8.0';
+    this.launcherVersion = options.launcherVersion ?? '0.9.0';
     this.fetchImpl = options.fetchImpl;
     this.config = config;
     this.http = http;
@@ -417,7 +418,7 @@ export class LauncherContext {
     const http = new HttpClient({
       mirror: () => contextRef.config.mirror,
       fetchImpl: options.fetchImpl,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.8.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.9.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     // 通过闭包让 HttpClient 动态读取最新配置中的镜像设置
@@ -427,7 +428,7 @@ export class LauncherContext {
       concurrency: config.download.concurrency,
       retriesPerUrl: config.download.retriesPerUrl,
       retryDelayMs: config.download.retryDelayMs,
-      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.8.0'} (Minecraft Java Edition launcher)`,
+      userAgent: `LumenLauncher/${options.launcherVersion ?? '0.9.0'} (Minecraft Java Edition launcher)`,
       logger: options.logger,
     });
     contextRef = new LauncherContext(options, config, http, downloader, library);
@@ -1255,6 +1256,16 @@ export class LauncherContext {
 
   acceptServerEula(id: string, confirmation: { confirmed: boolean }): Promise<ServerDetails> {
     return this.servers.acceptEula(id, confirmation);
+  }
+
+  async updateServerConfig(id: string, patch: ServerConfigPatch): Promise<ServerDetails> {
+    if (this.serverRunner.isRunning(id)) {
+      throw new LauncherError('服务端正在运行中，无法修改配置', {
+        code: 'SERVER_RUNNING',
+        suggestion: '请先停止服务端再保存配置（运行中的服务端退出时可能覆盖 server.properties，内存等启动参数也需重启后生效）。',
+      });
+    }
+    return this.servers.updateServerConfig(id, patch);
   }
 
   async deleteServer(id: string, confirmation: { confirmed: boolean }): Promise<{ id: string }> {

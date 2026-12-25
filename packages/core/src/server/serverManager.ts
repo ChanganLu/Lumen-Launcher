@@ -20,7 +20,17 @@ import {
   type Requirement,
 } from '../profile/schema';
 import type { ServerBuildSummary, ServerProviders, ServerType } from './providers';
-import { allocateServerPort, parseServerPort, parseServerProperty, probePortAvailable, setServerPort } from './ports';
+import { allocateServerPort, probePortAvailable, setServerPort } from './ports';
+import {
+  applyServerJavaPatch,
+  applyServerPropertiesPatch,
+  effectiveServerJavaConfig,
+  parseServerPropertiesConfig,
+  type ServerConfigPatch,
+  type ServerJavaConfig,
+  type ServerJavaEffective,
+  type ServerPropertiesConfig,
+} from './serverConfig';
 
 export interface ServerJarInfo {
   filename: string;
@@ -56,6 +66,8 @@ export interface ServerInstance {
   mods: Requirement[];
   lockedMods: LockedModFile[];
   eulaAcceptedAt: string | null;
+  /** Java 内存配置（启动命令 -Xms/-Xmx；缺省时使用默认值） */
+  java?: ServerJavaConfig;
   createdAt: string;
   updatedAt?: string;
 }
@@ -73,6 +85,10 @@ export interface ServerDetails extends ServerInstance {
   port: number;
   /** 从 server.properties 解析的主世界目录名（缺失时 world） */
   levelName: string;
+  /** 常用服务器配置（server.properties 解析结果） */
+  properties: ServerPropertiesConfig;
+  /** 生效的 Java 内存配置（最小/最大内存，用于启动命令 -Xms/-Xmx） */
+  java: ServerJavaEffective;
 }
 
 export interface ServerHooks {
@@ -311,6 +327,8 @@ export class ServerManager {
     } catch {
       propertiesContent = null;
     }
+    const properties = parseServerPropertiesConfig(propertiesContent);
+    const java = effectiveServerJavaConfig(instance.java, instance.javaMajor);
     return {
       ...instance,
       dir,
@@ -319,8 +337,10 @@ export class ServerManager {
       eulaPath,
       modsDir: path.join(dir, 'mods'),
       eulaState: parseEulaState(eulaContent),
-      port: parseServerPort(propertiesContent),
-      levelName: parseServerProperty(propertiesContent, 'level-name', 'world'),
+      port: properties.port,
+      levelName: properties.levelName,
+      properties,
+      java,
     };
   }
 
@@ -579,6 +599,38 @@ export class ServerManager {
       hashes: { primary: primary.hash, algo: primary.algo },
       launch: { kind: 'jar', jarFile: download.filename },
     };
+  }
+
+  /**
+   * 保存服务端常用配置：属性修改写入 server.properties；内存配置写入 server.json（启动命令使用 -Xms/-Xmx）。
+   * 运行中的服务端由上层（LauncherContext）拒绝修改，避免 server.properties 被运行中的服务端退出时覆盖。
+   */
+  async updateServerConfig(id: string, patch: ServerConfigPatch): Promise<ServerDetails> {
+    const instance = await this.readInstance(id);
+    const propertiesPath = path.join(this.serverDir(id), 'server.properties');
+    let currentText: string | null = null;
+    try {
+      currentText = await fsp.readFile(propertiesPath, 'utf8');
+    } catch {
+      currentText = null;
+    }
+    const baseText = currentText ?? SERVER_PROPERTIES_TEMPLATE;
+    // 先校验并生成新内容/新内存配置，全部通过后再落盘（避免部分写入）
+    const nextPropertiesText = applyServerPropertiesPatch(baseText, patch.properties);
+    const currentJava = effectiveServerJavaConfig(instance.java, instance.javaMajor);
+    const nextJava = patch.java ? applyServerJavaPatch(currentJava, patch.java) : currentJava;
+    if (currentText === null || nextPropertiesText !== baseText) {
+      const temp = `${propertiesPath}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
+      await fsp.writeFile(temp, nextPropertiesText, 'utf8');
+      await fsp.rename(temp, propertiesPath);
+    }
+    const updated: ServerInstance = {
+      ...instance,
+      java: { minMemoryMb: nextJava.minMemoryMb, maxMemoryMb: nextJava.maxMemoryMb },
+      updatedAt: new Date().toISOString(),
+    };
+    await atomicWriteJson(this.metaPath(id), updated);
+    return this.toDetails(updated);
   }
 
   /** 删除服务端实例目录（<dataDir>/servers/<id>）；不会删除资源库中共享的对象。必须显式确认。 */
@@ -982,9 +1034,12 @@ export class ServerManager {
     await this.library.saveIndex();
   }
 
-  /** 供界面展示的服务端启动命令提示（不自动启动服务端） */
-  launchHint(details: ServerDetails, memoryMb = 2048): string {
-    const mem = `-Xms${Math.min(512, memoryMb)}M -Xmx${memoryMb}M`;
+  /** 供界面展示的服务端启动命令提示（不自动启动服务端）；默认使用实例保存的内存配置 */
+  launchHint(details: ServerDetails, memoryMb?: number): string {
+    const config = details.java ?? effectiveServerJavaConfig(undefined, details.javaMajor);
+    const max = memoryMb !== undefined && memoryMb >= 256 ? Math.round(memoryMb) : config.maxMemoryMb;
+    const min = memoryMb !== undefined ? Math.min(config.minMemoryMb, max) : config.minMemoryMb;
+    const mem = `-Xms${min}M -Xmx${max}M`;
     if (details.launch.kind === 'args') {
       const argsFile = process.platform === 'win32' ? details.launch.winArgsFile : details.launch.unixArgsFile;
       return `java ${mem} @user_jvm_args.txt @${argsFile} nogui`;

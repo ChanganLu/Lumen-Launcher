@@ -5,6 +5,7 @@ import { Badge, ConfirmDialog, Modal, ProgressBar, Spinner, useToast } from '../
 import { LocalImportDialog } from '../LocalImportDialog';
 import { LibraryPickerDialog } from '../LibraryPickerDialog';
 import { ImportProfileServerDialog } from './ImportProfileServerDialog';
+import { ServerConfigDialog } from './ServerConfigDialog';
 import type { ServerRuntime } from '../App';
 
 const SERVER_TYPE_INFO: { id: ServerType; label: string; buildLabel: string; supportsMods: boolean }[] = [
@@ -31,13 +32,15 @@ function typeInfo(type: ServerType) {
 }
 
 function commandFor(server: ServerDetails): string {
-  const mem = (server.javaMajor ?? 21) >= 25 ? 4096 : 2048;
+  const min = server.java?.minMemoryMb ?? 512;
+  const max = server.java?.maxMemoryMb ?? ((server.javaMajor ?? 21) >= 25 ? 4096 : 2048);
+  const mem = `-Xms${min}M -Xmx${max}M`;
   if (server.launch.kind === 'args') {
     const isWin = /win/i.test(server.launch.winArgsFile ?? '') || !server.launch.unixArgsFile;
     const argsFile = isWin ? server.launch.winArgsFile : server.launch.unixArgsFile;
-    return `java -Xms512M -Xmx${mem}M @user_jvm_args.txt @${argsFile} nogui`;
+    return `java ${mem} @user_jvm_args.txt @${argsFile} nogui`;
   }
-  return `java -Xms512M -Xmx${mem}M -jar ${server.launch.jarFile} nogui`;
+  return `java ${mem} -jar ${server.launch.jarFile} nogui`;
 }
 
 export function ServersPage({ progressMap, serverRuntime }: { progressMap: Record<string, JobProgress>; serverRuntime: Record<string, ServerRuntime> }) {
@@ -49,6 +52,7 @@ export function ServersPage({ progressMap, serverRuntime }: { progressMap: Recor
   const [deleting, setDeleting] = useState(false);
   const [expandedCmd, setExpandedCmd] = useState<string | null>(null);
   const [showImportProfile, setShowImportProfile] = useState(false);
+  const [configTarget, setConfigTarget] = useState<ServerDetails | null>(null);
   const [startBusy, setStartBusy] = useState<string | null>(null);
   const [stopTarget, setStopTarget] = useState<ServerDetails | null>(null);
   const [stopping, setStopping] = useState(false);
@@ -215,7 +219,10 @@ export function ServersPage({ progressMap, serverRuntime }: { progressMap: Recor
                     <span className="kv-label">目录</span> <span className="mono">{server.dir}</span>
                   </div>
                   <div>
-                    <span className="kv-label">监听</span> 端口 <b>{server.port}</b>（可在 <span className="mono">server.properties</span> 中修改；新建实例会自动避开已占用端口） · 主世界目录 <span className="mono">{server.levelName}</span>
+                    <span className="kv-label">监听</span> 端口 <b>{server.port}</b>（可在“服务器配置”中修改；新建实例会自动避开已占用端口） · 主世界目录 <span className="mono">{server.levelName}</span>
+                  </div>
+                  <div>
+                    <span className="kv-label">配置</span> 正版验证 {server.properties.onlineMode ? '开启' : '关闭'} · 最大人数 {server.properties.maxPlayers} · 显示距离 {server.properties.viewDistance} / 模拟距离 {server.properties.simulationDistance} · 内存 <span className="mono">-Xms{server.java.minMemoryMb}M -Xmx{server.java.maxMemoryMb}M</span>
                   </div>
                   <div>
                     <span className="kv-label">Java</span> 需要 Java {server.javaMajor ?? '（请参考对应版本要求）'}+ · 创建于 {formatTime(server.createdAt)}
@@ -238,6 +245,9 @@ export function ServersPage({ progressMap, serverRuntime }: { progressMap: Recor
                       {startBusy === server.id ? '正在启动…' : '启动服务器（后台）'}
                     </button>
                   )}
+                  <button className="btn btn-small" onClick={() => setConfigTarget(server)} data-testid={`server-config-${server.id}`} title="修改 server.properties（正版验证/最大人数/显示距离/模拟距离等）与启动内存配置">
+                    服务器配置…
+                  </button>
                   <button className="btn btn-small" onClick={() => void openDir(server)}>
                     打开目录
                   </button>
@@ -302,6 +312,19 @@ export function ServersPage({ progressMap, serverRuntime }: { progressMap: Recor
             for (const failed of result.failedMods) {
               toast.push({ kind: 'error', message: `模组「${failed.title}」未能导入服务端：${failed.message}`, suggestion: failed.suggestion });
             }
+            await reload();
+          }}
+        />
+      ) : null}
+
+      {configTarget ? (
+        <ServerConfigDialog
+          server={configTarget}
+          running={['starting', 'running', 'stopping'].includes(serverRuntime[configTarget.id]?.state ?? '')}
+          onClose={() => setConfigTarget(null)}
+          onSaved={async (updated) => {
+            setConfigTarget(null);
+            toast.success(`已保存服务端「${updated.name}」配置：server.properties 与内存配置（-Xms${updated.java.minMemoryMb}M -Xmx${updated.java.maxMemoryMb}M）已更新`);
             await reload();
           }}
         />

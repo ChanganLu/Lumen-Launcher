@@ -23,7 +23,7 @@ import {
   type ThemeMode,
 } from '@lumen/core';
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 
 const HELP = `Lumen Launcher CLI ${VERSION}
 
@@ -92,6 +92,14 @@ const HELP = `Lumen Launcher CLI ${VERSION}
       显式同意 Minecraft EULA 并写入 eula=true（必须携带 --yes 表示你已阅读并同意）
   server start <id> [--memory MB]
       在启动器管理的子进程中启动服务端（自动校验 EULA/端口/文件/Java），当前终端流式显示日志，Ctrl+C 优雅发送 stop 停止
+  server config <id> [选项...]
+      查看或修改服务端常用配置（保存后写入 server.properties；内存配置写入 server.json 并用于启动命令 -Xms/-Xmx）：
+      --motd <文本> --port <端口> --online-mode <true|false> --max-players <N>
+      --view-distance <N> --simulation-distance <N> --difficulty <peaceful|easy|normal|hard>
+      --gamemode <survival|creative|adventure|spectator> --pvp <true|false>
+      --white-list <true|false> --enforce-whitelist <true|false> --allow-flight <true|false>
+      --enable-command-block <true|false> --spawn-protection <N>
+      --min-memory <MB> --max-memory <MB>    （服务端运行中无法修改，需先停止）
   server import-profile <profileId> [--name <名称>] [--force-keep <项目名>]... [--exclude <项目名>]...
       从游戏配置创建服务端：保留 MC 版本与加载器/加载器版本，自动过滤仅客户端模组与资源包，
       --force-keep 可强制保留指定的仅客户端模组，--exclude 可手动排除某些默认保留的模组（启动时若不匹配由服务端/加载器报错）
@@ -1106,6 +1114,61 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === 'config') {
+    const args = parseArgs(rest);
+    const id = args.positional[0];
+    if (!id) throw new CliError('用法：server config <id> [--motd 文本] [--port N] [--online-mode true|false] ... [--min-memory MB] [--max-memory MB]');
+    const boolOpt = (key: string): boolean | undefined => {
+      const value = str(args, key);
+      if (value === undefined) return undefined;
+      if (['true', '1', 'yes', 'on'].includes(value.toLowerCase())) return true;
+      if (['false', '0', 'no', 'off'].includes(value.toLowerCase())) return false;
+      throw new CliError(`--${key} 需要 true 或 false，收到：${value}`);
+    };
+    const properties: Record<string, unknown> = {};
+    const setIf = (key: string, prop: string, value: unknown) => {
+      if (value !== undefined) properties[prop] = value;
+    };
+    setIf('motd', 'motd', str(args, 'motd'));
+    setIf('port', 'port', intOpt(args, 'port'));
+    setIf('online-mode', 'onlineMode', boolOpt('online-mode'));
+    setIf('max-players', 'maxPlayers', intOpt(args, 'max-players'));
+    setIf('view-distance', 'viewDistance', intOpt(args, 'view-distance'));
+    setIf('simulation-distance', 'simulationDistance', intOpt(args, 'simulation-distance'));
+    setIf('difficulty', 'difficulty', str(args, 'difficulty'));
+    setIf('gamemode', 'gamemode', str(args, 'gamemode'));
+    setIf('pvp', 'pvp', boolOpt('pvp'));
+    setIf('white-list', 'whiteList', boolOpt('white-list'));
+    setIf('enforce-whitelist', 'enforceWhitelist', boolOpt('enforce-whitelist'));
+    setIf('allow-flight', 'allowFlight', boolOpt('allow-flight'));
+    setIf('enable-command-block', 'enableCommandBlock', boolOpt('enable-command-block'));
+    setIf('spawn-protection', 'spawnProtection', intOpt(args, 'spawn-protection'));
+    const java: Record<string, unknown> = {};
+    const minMemory = intOpt(args, 'min-memory');
+    if (minMemory !== undefined) java.minMemoryMb = minMemory;
+    const maxMemory = intOpt(args, 'max-memory');
+    if (maxMemory !== undefined) java.maxMemoryMb = maxMemory;
+    const hasPatch = Object.keys(properties).length > 0 || Object.keys(java).length > 0;
+    const printConfig = (d: Awaited<ReturnType<LauncherContext['getServer']>>, includeHint: boolean) => {
+      console.log(`服务端「${d.name}」（${d.id}）· ${d.type} ${d.minecraft} · 端口 ${d.properties.port} · EULA ${d.eulaState}`);
+      console.log(
+        `  server.properties：motd="${d.properties.motd}" · 正版验证 ${d.properties.onlineMode ? '开' : '关'} · 最大人数 ${d.properties.maxPlayers} · 显示距离 ${d.properties.viewDistance} · 模拟距离 ${d.properties.simulationDistance} · 难度 ${d.properties.difficulty} · 模式 ${d.properties.gamemode} · PvP ${d.properties.pvp ? '开' : '关'} · 白名单 ${d.properties.whiteList ? '开' : '关'}（强制 ${d.properties.enforceWhitelist ? '开' : '关'}） · 允许飞行 ${d.properties.allowFlight ? '开' : '关'} · 命令方块 ${d.properties.enableCommandBlock ? '开' : '关'} · 出生点保护 ${d.properties.spawnProtection}`,
+      );
+      console.log(`  内存（server.json）：-Xms${d.java.minMemoryMb}M -Xmx${d.java.maxMemoryMb}M · 主世界目录 ${d.levelName}`);
+      if (includeHint) console.log(`  启动命令：cd "${d.dir}" && ${ctx.servers.launchHint(d)}`);
+    };
+    if (!hasPatch) {
+      printConfig(await ctx.getServer(id), true);
+      return;
+    }
+    const updated = await ctx.updateServerConfig(id, {
+      ...(Object.keys(properties).length > 0 ? { properties: properties as never } : {}),
+      ...(Object.keys(java).length > 0 ? { java: java as never } : {}),
+    });
+    console.log(`已保存服务端「${updated.name}」配置：修改已写入 server.properties，内存配置写入 server.json（启动命令使用 -Xms/-Xmx）`);
+    printConfig(updated, true);
+    return;
+  }
   if (sub === 'start') {
     const args = parseArgs(rest);
     const id = args.positional[0];
@@ -1185,7 +1248,7 @@ async function cmdServer(ctx: LauncherContext, argv: string[]): Promise<void> {
     }
     const details = await ctx.acceptServerEula(id, { confirmed: true });
     console.log(`已为用户「${details.name}」写入 eula=true（${details.eulaAcceptedAt}）`);
-    console.log(`启动提示：cd "${details.dir}" && ${ctx.servers.launchHint(details, (details.javaMajor ?? 21) >= 25 ? 4096 : 2048)}`);
+    console.log(`启动提示：cd "${details.dir}" && ${ctx.servers.launchHint(details)}`);
     return;
   }
   throw new CliError(`未知的 server 子命令：${sub ?? ''}`);

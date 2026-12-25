@@ -30,3 +30,7 @@
 ## v0.8.0（2026-12-24）
 
 - 本次大版本仅在 `.dev-data` 测试 Profile 中临时添加并移除了真实 Modrinth 模组 gca 与资源包 protect-my-eyes 验证匹配/强制覆盖，已恢复 Profile 为仅 Sodium；无已跟踪临时文件需要归档。
+
+## v0.9.0（2026-12-25）
+
+- 本次大版本验证用测试服务端 `Config Test Server` 已在 `.dev-data` 中创建、修改配置并删除；工作区根目录没有需要归档的已跟踪临时文件，探测产物仍在 gitignored `.dev-data/`。

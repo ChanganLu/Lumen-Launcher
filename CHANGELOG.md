@@ -1,5 +1,39 @@
 # CHANGELOG
 
+## [0.9.0] - 2026-12-25
+
+### 服务端常用配置编辑（保存后写入 server.properties 与启动命令）
+
+- **配置模型**（`packages/core/src/server/serverConfig.ts` + `ServerManager`）：
+  - `server.properties` 常用字段解析/校验/写回：`server-port`（1–65535）、`motd`（非空、无换行、≤200 字符）、`online-mode`（正版验证）、`max-players`（1–2000）、`view-distance`（3–32）、`simulation-distance`（3–32）、`difficulty`（peaceful/easy/normal/hard）、`gamemode`（survival/creative/adventure/spectator）、`pvp`、`white-list`、`enforce-whitelist`、`allow-flight`、`enable-command-block`、`spawn-protection`（0–1000）。`level-name` 只读展示，不在配置补丁中修改以免误换主世界目录。
+  - 内存配置保存到 `server.json` 的 `java: { minMemoryMb, maxMemoryMb }`：最小 128–131072 MB、最大 256–262144 MB、最小不能大于最大；未设置时按 `javaMajor >= 25 → 512–4096 MB，否则 512–2048 MB` 取默认值。
+  - `ServerInstance` 新增可选 `java`；`ServerDetails` 新增 `properties`（解析后的常用配置）与 `java`（生效内存配置）；`updateServerConfig(id, patch)` 先**完整校验属性与内存两部分**再落盘（属性仅在内容变化时以临时文件+重命名原子写入 `server.properties`，保留模板中的其它键如 `level-type`；`server.json` 原子写入）。校验失败抛 `SERVER_CONFIG_INVALID` 且不产生部分修改。
+  - **运行中禁止修改**：`LauncherContext.updateServerConfig` 在服务端运行中抛出 `SERVER_RUNNING`（停止中的服务端退出时可能覆盖 `server.properties`，内存等启动参数也需重启后生效）。
+  - **启动命令使用保存的内存配置**：`ServerRunner.start` 默认读取 `details.java` 的 `-Xms`/`-Xmx`（`--memory` 显式参数仅覆盖本次最大内存）；启动日志显示“内存 min–max MB”；`ServerManager.launchHint(details)` 默认使用保存的内存配置（修复 CLI `server accept-eula` 之前固定传 4096/2048 导致不显示保存内存的问题）。
+- **桌面端 UI**（`ServerConfigDialog.tsx` + `ServersPage.tsx`）：
+  - 服务端卡片新增“**服务器配置…**”按钮与配置摘要行（正版验证开/关 · 最大人数 · 显示/模拟距离 · 内存 `-Xms… -Xmx…`）；启动命令复制/显示同步使用保存的内存配置。
+  - 配置弹窗包含：MOTD、端口（提示只读主世界目录）、最大人数、显示距离、模拟距离、出生点保护、难度、默认游戏模式；开关：正版验证（online-mode，说明离线风险）、PvP、白名单、强制白名单、允许飞行、命令方块；内存：最小/最大内存（MB）与**保存后启动命令预览**（`java -Xms… -Xmx… -jar … nogui` 或 Forge/NeoForge `@user_jvm_args.txt @…`）。
+  - 客户端校验整数范围与最小≤最大；服务端运行中时弹窗显示警告并禁用保存。保存成功后更新卡片、提示已写入 `server.properties` 与 `server.json`。
+  - 新增 IPC `servers.updateConfig`。
+- **CLI**：新增 `server config <id>` 查看当前配置与生效启动命令；`server config <id> --motd … --port N --online-mode true|false --max-players N --view-distance N --simulation-distance N --difficulty … --gamemode … --pvp … --white-list … --enforce-whitelist … --allow-flight … --enable-command-block … --spawn-protection N --min-memory MB --max-memory MB` 保存修改并回显配置与新启动命令（布尔值支持 true/false/1/0/yes/no/on/off）。
+- 版本号升至 **0.9.0**（package.json ×4、CLI、桌面端、默认 launcherVersion、User-Agent）。
+
+### 验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 165 个测试全部通过**（原 163 + 新 2）。新增：
+  - `server.test.ts`“读取与保存服务器常用配置”：默认值（online-mode=true、max-players=20、view/simulation=10、内存 512–2048 等）；一次 patch 修改全部属性与内存后验证返回值、`server.properties` 写入内容（保留 `level-type` 等其它键）、`server.json` 的 `java`、重新读取解析、`launchHint` 包含 `-Xms1024M -Xmx3072M`；非法值（端口 0、人数 99999、显示距离 2、非法难度、MOTD 换行、最小>最大、最小 64、混合补丁内存非法）全部抛 `SERVER_CONFIG_INVALID` 且 `server.properties` 与 `server.json` 保持原样。
+  - `server-process.test.ts`“未传 memoryMb 时使用服务端保存的内存配置”：`details.java = {768, 2560}` 启动参数含 `-Xms768M -Xmx2560M`；显式 `memoryMb: 6144` 时含 `-Xms768M -Xmx6144M`。
+- 桌面端 `pnpm e2e` 通过（既有流程无回归）。
+- **真实 CLI 验证（`.dev-data`，验证后已删除测试服务端）**：创建 Fabric 26.4.1 服务端 → `server config` 显示默认配置与 `-Xms512M -Xmx4096M`；一次保存修改（motd=`My Fabric Server`、端口 25600、online-mode=false、最大人数 30、显示距离 12、模拟距离 8、难度 hard、模式 creative、pvp/白名单/强制白名单/允许飞行/命令方块/出生点保护 0、内存 768–2560）→ `server.properties` 对应键全部更新且保留 `level-type`，`server.json` 保存 `java: {768, 2560}`，启动命令预览为 `java -Xms768M -Xmx2560M -jar fabric-server-launch.jar nogui`；`server accept-eula` 提示同步显示 `-Xms768M -Xmx2560M`（修复前误显示 4096）；非法布尔值 `--online-mode maybe` 返回可读错误。
+
+### 已知限制（v0.9.0）
+
+- 配置编辑仅在服务端停止时允许（运行中服务端退出可能覆盖 `server.properties`，内存等参数需重启生效）；修改不会热加载到正在运行的进程。
+- 界面未暴露 `level-name`（只读展示）与 `level-seed`、`server-ip`、`rcon`、`resource-pack` 等较少用键（可在停止后手动编辑 `server.properties`，启动器不会覆盖未改动的键；通过配置补丁保存时只更新上述常用键）。
+- Forge/NeoForge 启动命令同时带 `-Xms/-Xmx` 与 `@user_jvm_args.txt`；若 `user_jvm_args.txt` 内自行写了 `-Xmx`，可能覆盖启动器保存的内存值（界面对此有提示）。
+- 端口修改不检查是否与其它实例冲突（启动前仍会检查占用并报 `SERVER_PORT_IN_USE`）；不会自动迁移世界目录（`level-name` 不改）。
+- 其余限制同 v0.8.x。
+
 ## [0.8.0] - 2026-12-24
 
 ### 模组 / 资源包大版本匹配（不再因 26.4 vs 26.4.1 过严拒绝）

@@ -184,4 +184,114 @@ describe('ServerManager', () => {
     const third = await manager.create({ name: 'Port Three', type: 'paper', minecraft: '1.21.11' });
     expect(third.port).toBe(25566);
   });
+
+  it('读取与保存服务器常用配置：server.properties 属性与 server.json 内存配置（-Xms/-Xmx）', async () => {
+    const manager = makeManager();
+    const created = await manager.create({ name: 'Config Server', type: 'paper', minecraft: '1.21.11' });
+    // 默认值来自模板与 javaMajor=21 的默认内存（512–2048 MB）
+    expect(created.properties).toMatchObject({
+      port: 25565,
+      motd: 'A Minecraft Server',
+      onlineMode: true,
+      maxPlayers: 20,
+      viewDistance: 10,
+      simulationDistance: 10,
+      difficulty: 'easy',
+      gamemode: 'survival',
+      pvp: true,
+      whiteList: false,
+      enforceWhitelist: false,
+      allowFlight: false,
+      enableCommandBlock: false,
+      spawnProtection: 16,
+      levelName: 'world',
+    });
+    expect(created.java).toEqual({ minMemoryMb: 512, maxMemoryMb: 2048 });
+    expect(manager.launchHint(created)).toContain('-Xms512M -Xmx2048M');
+
+    const updated = await manager.updateServerConfig(created.id, {
+      properties: {
+        port: 25580,
+        motd: 'My Modded Server',
+        onlineMode: false,
+        maxPlayers: 30,
+        viewDistance: 12,
+        simulationDistance: 8,
+        difficulty: 'hard',
+        gamemode: 'creative',
+        pvp: false,
+        whiteList: true,
+        enforceWhitelist: true,
+        allowFlight: true,
+        enableCommandBlock: true,
+        spawnProtection: 0,
+      },
+      java: { minMemoryMb: 1024, maxMemoryMb: 3072 },
+    });
+    expect(updated.properties).toMatchObject({
+      port: 25580,
+      motd: 'My Modded Server',
+      onlineMode: false,
+      maxPlayers: 30,
+      viewDistance: 12,
+      simulationDistance: 8,
+      difficulty: 'hard',
+      gamemode: 'creative',
+      pvp: false,
+      whiteList: true,
+      enforceWhitelist: true,
+      allowFlight: true,
+      enableCommandBlock: true,
+      spawnProtection: 0,
+    });
+    expect(updated.port).toBe(25580);
+    expect(updated.java).toEqual({ minMemoryMb: 1024, maxMemoryMb: 3072 });
+    expect(manager.launchHint(updated)).toContain('-Xms1024M -Xmx3072M');
+
+    // server.properties 已修改且保留模板中的其它键（如 level-type）；内存写入 server.json
+    const propsText = await fsp.readFile(updated.propertiesPath, 'utf8');
+    expect(propsText).toContain('server-port=25580');
+    expect(propsText).toContain('motd=My Modded Server');
+    expect(propsText).toContain('online-mode=false');
+    expect(propsText).toContain('max-players=30');
+    expect(propsText).toContain('view-distance=12');
+    expect(propsText).toContain('simulation-distance=8');
+    expect(propsText).toContain('difficulty=hard');
+    expect(propsText).toContain('gamemode=creative');
+    expect(propsText).toContain('pvp=false');
+    expect(propsText).toContain('white-list=true');
+    expect(propsText).toContain('enforce-whitelist=true');
+    expect(propsText).toContain('allow-flight=true');
+    expect(propsText).toContain('enable-command-block=true');
+    expect(propsText).toContain('spawn-protection=0');
+    expect(propsText).toContain('level-type=minecraft\\:normal');
+    const meta = JSON.parse(await fsp.readFile(path.join(updated.dir, 'server.json'), 'utf8'));
+    expect(meta.java).toEqual({ minMemoryMb: 1024, maxMemoryMb: 3072 });
+
+    // 重新读取（新的 ServerManager 实例）仍能解析保存的配置
+    const reread = await makeManager().list();
+    const loaded = await manager.get(created.id);
+    expect(loaded.properties.onlineMode).toBe(false);
+    expect(loaded.properties.maxPlayers).toBe(30);
+    expect(loaded.properties.viewDistance).toBe(12);
+    expect(loaded.java).toEqual({ minMemoryMb: 1024, maxMemoryMb: 3072 });
+    void reread;
+
+    // 校验失败时不写入任何改动（属性与内存配置保持原样）
+    const beforeProps = await fsp.readFile(updated.propertiesPath, 'utf8');
+    const beforeJs = await fsp.readFile(path.join(updated.dir, 'server.json'), 'utf8');
+    await expect(manager.updateServerConfig(created.id, { properties: { port: 0 } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { properties: { maxPlayers: 99999 } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { properties: { viewDistance: 2 } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { properties: { difficulty: 'nightmare' as never } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { properties: { motd: 'line1' + String.fromCharCode(10) + 'line2' } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { java: { minMemoryMb: 4096, maxMemoryMb: 2048 } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    await expect(manager.updateServerConfig(created.id, { java: { minMemoryMb: 64 } })).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    // 混合补丁中 Java 非法时，属性也不能被写入
+    await expect(
+      manager.updateServerConfig(created.id, { properties: { motd: 'Should Not Apply' }, java: { maxMemoryMb: 100 } }),
+    ).rejects.toMatchObject({ code: 'SERVER_CONFIG_INVALID' });
+    expect(await fsp.readFile(updated.propertiesPath, 'utf8')).toBe(beforeProps);
+    expect(await fsp.readFile(path.join(updated.dir, 'server.json'), 'utf8')).toBe(beforeJs);
+  });
 });

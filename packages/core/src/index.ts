@@ -42,6 +42,7 @@ export * from './launch/javaSelect';
 export * from './launch/launcher';
 export * from './server/providers';
 export * from './server/ports';
+export * from './server/serverConfig';
 export * from './server/serverManager';
 export * from './server/serverRunner';
 export * from './context';

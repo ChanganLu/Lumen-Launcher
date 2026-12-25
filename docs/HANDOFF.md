@@ -1,7 +1,31 @@
 # 项目：Minecraft 启动器（含资源库、自动下载与实验性共享存储）
 
-> **交接状态（最新：2026-12-24，版本 v0.8.0，分支 master）**
-> 新会话请先读下方“v0.8.0 交接”（模组/资源包大版本匹配、任意版本强制手动覆盖），再按需阅读 v0.7.x / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+> **交接状态（最新：2026-12-25，版本 v0.9.0，分支 master）**
+> 新会话请先读下方“v0.9.0 交接”（服务端常用配置编辑：server.properties 与内存启动参数），再按需阅读 v0.8.x / v0.7.x / v0.6.x / v0.5.0 / v0.4.0 历史交接与原始需求，以及 `docs/AGENTS.md`、`docs/MSA_LOGIN.md`、`docs/PITFALLS.md`、`CHANGELOG.md`。
+
+## v0.9.0 交接（2026-12-25：服务端常用配置编辑）
+
+### 本轮完成内容
+
+| 能力 | 说明 | 位置 |
+| --- | --- | --- |
+| 配置模型/校验/保存 | `server/serverConfig.ts`：`ServerPropertiesConfig`/`ServerJavaConfig`/`ServerConfigPatch`、`parseServerPropertiesConfig`、`applyServerPropertiesPatch`、`setServerProperty`、`effectiveServerJavaConfig`、`applyServerJavaPatch`、`normalizeManualSeed` 无关；校验失败 `SERVER_CONFIG_INVALID` 且不部分写入。`ServerManager.updateServerConfig(id, patch)` 写 `server.properties`（保留其它键）与 `server.json` 的 `java`；`ServerDetails` 新增 `properties`、`java`；`launchHint(details)` 默认用保存内存配置 | `core/src/server/serverConfig.ts`、`serverManager.ts` |
+| 运行中保护与启动内存 | `LauncherContext.updateServerConfig` 运行中拒绝（`SERVER_RUNNING`）；`ServerRunner.start` 使用 `details.java` 的 `-Xms/-Xmx`（`--memory` 仅覆盖最大内存），启动日志显示内存；修复 CLI `accept-eula` 的 `launchHint` 覆盖保存内存问题 | `context.ts`、`serverRunner.ts`、`cli.ts` |
+| 桌面端 UI | `ServerConfigDialog.tsx`：MOTD、端口（只读显示主世界目录）、最大人数、显示/模拟距离、出生点保护、难度、默认模式、正版验证/正版风险说明、PvP、白名单/强制白名单、允许飞行、命令方块、最小/最大内存与保存后启动命令预览；客户端范围校验；服务端运行中警告并禁用保存；`ServersPage` 新增“服务器配置…”按钮与配置摘要行、启动命令使用保存内存；IPC `servers.updateConfig` | `ServerConfigDialog.tsx`、`ServersPage.tsx`、`main.ts`、`styles.css` |
+| CLI | `server config <id>` 查看配置与生效启动命令；`server config <id> --motd --port --online-mode --max-players --view-distance --simulation-distance --difficulty --gamemode --pvp --white-list --enforce-whitelist --allow-flight --enable-command-block --spawn-protection --min-memory --max-memory` 保存并回显 | `packages/cli/src/cli.ts` |
+| 测试与文档 | `server.test.ts` 新增默认值/全量更新/属性文件保留其它键/server.json java/重新读取/launchHint/全部非法值+混合补丁不落盘测试；`server-process.test.ts` 新增保存内存 `-Xms/-Xmx` 与 `--memory` 覆盖测试；版本 **0.9.0**；`CHANGELOG.md` [0.9.0]；`docs/PITFALLS.md` #38；`docs/AGENTS.md`、`docs/HANDOFF.md`、`README.md`、`docs/APP_REVIEW.md`、`archive/README.md` 更新 | `packages/core/test/*`、`docs/*`、根配置 |
+
+### 本轮验证记录
+
+- `pnpm typecheck`、`pnpm build` 通过；`pnpm test`：**17 个测试文件 / 165 个测试全部通过**（原 163 + 新 2）；桌面端 `pnpm e2e` 通过。
+- **真实 CLI 验证（`.dev-data`，验证后删除测试服务端）**：创建 Fabric 26.4.1 服务端 → `server config` 显示默认（端口 25565、正版验证开、最大人数 20、距离 10/10、内存 `-Xms512M -Xmx4096M`）→ 一次保存修改 motd/端口 25600/online-mode=false/最大人数 30/显示距离 12/模拟距离 8/难度 hard/模式 creative/pvp 关/白名单与强制白名单开/允许飞行开/命令方块开/出生点保护 0/内存 768–2560 → `server.properties` 对应键全部更新且保留 `level-type=minecraft\:normal`；`server.json` `java: {minMemoryMb:768,maxMemoryMb:2560}`；启动提示为 `java -Xms768M -Xmx2560M -jar fabric-server-launch.jar nogui`（`server accept-eula` 已同步）；`--online-mode maybe` 返回可读错误（需要 true 或 false）。验证后已 `server delete --yes` 清理。
+
+### 已知限制与下一步
+
+- 仅服务端停止时可保存配置；不热加载到运行中进程；界面未暴露 `level-name`、`level-seed`、`server-ip`、rcon、resource-pack 等较少用键（可手动编辑，启动器仅更新常用键、保留其它键）；Forge/NeoForge 的 `user_jvm_args.txt` 若写了 `-Xmx` 可能覆盖启动器保存值（已提示）；改端口不检查跨实例冲突（启动时探测并报 `SERVER_PORT_IN_USE`）。
+- 下一步可增加更多 server.properties 字段与原始文本编辑器、配置修改后提示“需重启服务端”、端口冲突预检查；E2E 可创建测试服务端验证配置弹窗保存流程。**本轮未 push 到 GitHub**（仅本地提交）。
+
+---
 
 ## v0.8.0 交接（2026-12-24：模组/资源包大版本匹配 + 任意版本强制手动覆盖）
 
